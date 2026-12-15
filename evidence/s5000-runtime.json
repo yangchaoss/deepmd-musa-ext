@@ -1,6 +1,6 @@
 {
   "scope": "wheel discovery against SPI test double, real MUSA runtime and scratch acquisition only",
-  "wheel_sha256": "b4d96c9473e067871e664232cac09e790661e28b6359cbeb231f53c77249cfbe",
+  "wheel_sha256": "62ec51f375225048143027a54076b7b041ac4c600dc5bbbd24b39e3ca66a3523",
   "date": "2026-12-15",
   "discovery": [
     {
@@ -39,59 +39,68 @@
     "arms_us": [
       [
         "A",
-        17.15012695058249
+        10.699123095037066
       ],
       [
         "B",
-        17.420224594388856
+        18.871912061513285
       ],
       [
         "B",
-        17.92428906810528
+        18.773062492982717
       ],
       [
         "A",
-        10.675103339963243
+        10.718714747781632
       ],
       [
         "A",
-        11.065650596719934
+        10.66426170837076
       ],
       [
         "B",
-        17.55120320012793
+        17.797492091631284
       ],
       [
         "B",
-        17.549953099660343
+        19.56570326910878
       ],
       [
         "A",
-        10.871781341847964
+        11.988601499979268
       ],
       [
         "A",
-        10.85139069800789
+        12.85155462937837
       ],
       [
         "B",
-        17.504015431768494
+        23.88753705417912
       ],
       [
         "B",
-        17.434211031286395
+        23.684058533035568
       ],
       [
         "A",
-        11.241841775699868
+        15.032384908408858
       ]
     ],
     "median_us": {
-      "A": 10.968715969283949,
-      "B": 17.526984265714418
+      "A": 11.35365812388045,
+      "B": 19.218807665311033
     },
-    "native_over_managed": 0.6258187833682551
+    "native_over_managed": 0.5907576745446713
   },
   "hardware": "one MTT S5000, same device for all arms",
-  "limitations": "Not training or a whole-model speedup."
+  "limitations": "Not training or a whole-model speedup.",
+  "provider_api": [
+    "resolve_device",
+    "memory_info",
+    "new_stream",
+    "current_stream",
+    "new_event",
+    "get_workspace",
+    "stream"
+  ]
 }

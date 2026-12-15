@@ -58,6 +58,16 @@ assert 'torch' not in sys.modules
             check=True,
         )
 
+    def test_lazy_provider_delegates(self):
+        provider = device.MusaDevice()
+        with patch.object(workspace, "get_workspace", return_value=self.manager) as get:
+            pool = provider.get_workspace("musa:0", budget_bytes=128, reserve_bytes=32)
+            self.assertIs(pool, self.manager)
+            get.assert_called_once_with("musa:0", budget_bytes=128, reserve_bytes=32)
+        api = SimpleNamespace(musa=SimpleNamespace(stream=lambda stream: stream))
+        with patch.object(device, "_torch", return_value=api):
+            self.assertIs(provider.stream(self.stream), self.stream)
+
     def test_rank(self):
         for rank in (-1, True, 2.5):
             with self.assertRaises(ValueError):

@@ -48,14 +48,15 @@ def probe(provider):
     memory = provider.memory_info(device)
     assert memory and memory[0] > (1 << 30)
     size = 2 << 20
-    pool = get_workspace(device, budget_bytes=4 * size)
+    pool = provider.get_workspace(device, budget_bytes=4 * size)
     assert get_workspace("musa:0") is pool
+    assert provider.get_workspace(device) is pool
     assert pool.reserve("graph", size)
     assert not pool.reserve("oversize", 4 * size)
     streams = [provider.new_stream(device) for _ in range(2)]
     pointers, results = [], []
     for i, stream in enumerate(streams):
-        with musa.stream(stream), pool.acquire(("test", 0), size, stream=stream) as x:
+        with provider.stream(stream), pool.acquire(("test", 0), size, stream=stream) as x:
             assert x is not None
             pointers.append(x.data_ptr())
             x.fill_(i + 1)

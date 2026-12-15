@@ -27,6 +27,11 @@ replace the real integration test in the host repository.
 
 ## Shared memory budget
 
+Host code can use `svc = resolve_provider("device", "musa")` from the
+host SPI and call `svc.get_workspace(device, **limits)` without importing a
+vendor module. Use `with svc.stream(svc.new_stream(device)):` for auxiliary
+work and record events before returning ownership to the main stream.
+
 Use `get_workspace(device, budget_bytes=..., reserve_bytes=...)` once per
 process and rank before the first consumer. Later consumers use
 `get_workspace(device)` and cannot silently replace these settings.
@@ -54,11 +59,11 @@ The manager reports byte counts, active loans, reuse and evictions via
 MTT S5000. The registration test and the factory call before device resolution
 loaded no torch, torch_musa or Triton modules. Invalid ranks and budget
 overflow were rejected. Two device streams used distinct buffers, and both
-returned the expected values. All six CPU unit tests also passed.
+returned the expected values. All seven CPU unit tests also passed.
 
 The synchronized scratch microbenchmark compared A, a fresh 2 MiB tensor
 plus fill on the native allocator, against B, acquire plus the same fill.
 After 24 warm-ups per arm, three ABBA blocks of 512 calls per arm measured
-median 10.97 µs for A and 17.53 µs for B. The manager added 6.56 µs per call.
+median 11.35 µs for A and 19.22 µs for B. The manager added 7.87 µs per call.
 The purpose here is bounded reusable memory and stream isolation. End-to-end
 performance must be checked independently by each consumer.

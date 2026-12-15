@@ -70,3 +70,13 @@ class MusaDevice:
     current_stream = staticmethod(current_stream)
     new_stream = staticmethod(new_stream)
     new_event = staticmethod(new_event)
+
+    def get_workspace(self, device: Any, **limits: int | None) -> Any:
+        """Return the device's common rank-local budget without importing it at discovery."""
+        from .runtime.workspace import get_workspace
+
+        return get_workspace(device, **limits)
+
+    def stream(self, stream: Any) -> Any:
+        """Enter an existing stream with the vendor's context manager."""
+        return _torch().musa.stream(stream)
