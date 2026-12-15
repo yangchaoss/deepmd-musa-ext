@@ -33,7 +33,7 @@ class RuntimeTests(unittest.TestCase):
 import sys, types
 from types import ModuleType
 calls = []
-for name in ['deepmd', 'deepmd.pt_expt', 'deepmd.pt_expt.utils', 'deepmd.pt_expt.utils.accelerator']:
+for name in ['deepmd', 'deepmd.pt_expt', 'deepmd.pt_expt.utils', 'deepmd.pt_expt.accelerator']:
     sys.modules[name] = ModuleType(name)
 sys.modules[name].register_provider = lambda *args, **kwargs: calls.append((args, kwargs))
 import deepmd_musa_ext.bootstrap

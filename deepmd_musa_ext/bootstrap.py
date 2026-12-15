@@ -10,9 +10,9 @@ def _factory():
 
 def _register() -> None:
     try:
-        from deepmd.pt_expt.utils.accelerator import register_provider
+        from deepmd.pt_expt.accelerator import register_provider
     except ModuleNotFoundError as exc:
-        if exc.name != "deepmd.pt_expt.utils.accelerator":
+        if exc.name != "deepmd.pt_expt.accelerator":
             raise
         return
     register_provider(
