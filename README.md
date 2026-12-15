@@ -12,7 +12,7 @@ The runtime never changes an optimizer, precision, training batch or model.
 
 Build with `python -m pip wheel . --no-deps -w dist`. Install the wheel in a
 version-compatible PyTorch and torch_musa environment. The host must request
-`DEVICE=musa` explicitly. The plugin imports the accelerator runtime only when
+`DP_DEVICE_PROVIDER=musa` explicitly (leave `DEVICE` unset or set it to `musa`). The plugin imports the accelerator runtime only when
 a device service is called. It checks the PrivateUse1 device mapping and
 validates LOCAL_RANK before binding.
 
