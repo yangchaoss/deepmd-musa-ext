@@ -137,7 +137,12 @@ class WorkspaceManager:
             else:
                 slot.busy = True
         try:
-            yield slot.storage[:nbytes] if slot is not None else None
+            if slot is None:
+                yield None
+            elif slot.size == nbytes:
+                yield slot.storage
+            else:
+                yield slot.storage[:nbytes]
         finally:
             if slot is not None:
                 with self._lock:

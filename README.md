@@ -1,0 +1,64 @@
+# deepmd-musa-ext
+
+This wheel provides the MUSA device factory for DeePMD pt_expt SPI v1. The
+host implements `deepmd.pt_expt.accelerator.register_provider`. On older hosts
+without this module the entry point returns without registering anything.
+Missing transitive dependencies and registration errors are propagated.
+The loader registers the device only. Install optional compiler, graph and
+operator providers as separate distributions with their own entry point names.
+The runtime never changes an optimizer, precision, training batch or model.
+
+## Use and validation
+
+Build with `python -m pip wheel . --no-deps -w dist`. Install the wheel in a
+version-compatible PyTorch and torch_musa environment. The host must request
+`DEVICE=musa` explicitly. The plugin imports the accelerator runtime only when
+a device service is called. It checks the PrivateUse1 device mapping and
+validates LOCAL_RANK before binding.
+
+Run `python -B -m unittest discover -v -s tests` from the source checkout.
+For the hardware test, first run `python tests/probe_musa.py --absent` in an
+environment without the wheel. Then install the wheel in an isolated copy or
+unzip it into an empty directory placed first on PYTHONPATH and run
+`python tests/probe_musa.py`. The probe loads the actual wheel entry point
+against a recording registry, then runs the real device service. It does not
+claim to initialize a full DeePMD model. The recording registry does not
+replace the real integration test in the host repository.
+
+## Shared memory budget
+
+Use `get_workspace(device, budget_bytes=..., reserve_bytes=...)` once per
+process and rank before the first consumer. Later consumers use
+`get_workspace(device)` and cannot silently replace these settings.
+The default cap is one eighth of the device total with 1 GiB driver-free
+headroom. Lower free memory triggers eviction of idle scratch and refusal of
+new allocations. Resume uses up to 64 MiB of hysteresis. A missing or
+unsupported memory query disables new allocations. Device faults propagate.
+
+For scratch, enter the device and stream contexts, then use
+`with pool.acquire(("g6", m, n, splits), size_in_bytes) as scratch:`.
+None means to take the native path before launch. Live tensors must stay
+within the borrow scope on that stream. The pool owns backing storage and
+reuses it only on the allocation stream. It never replays a failed operation.
+Do not retain these buffers inside a captured graph. For graph-owned storage
+or an external cache, use `reserve(("graph", signature), nbytes)` before
+allocation and `release(key)` after all users and in-flight events are done.
+The owning component must account for its own pinned and captured allocations.
+`clear()` evicts idle scratch and does not release external reservations.
+The manager reports byte counts, active loans, reuse and evictions via
+`stats()`. This is per-process accounting, not coordination across processes.
+
+## S5000 measurement
+
+[Raw observations](evidence/s5000-runtime.json) cover PyTorch 2.9 on a single
+MTT S5000. The registration test and the factory call before device resolution
+loaded no torch, torch_musa or Triton modules. Invalid ranks and budget
+overflow were rejected. Two device streams used distinct buffers, and both
+returned the expected values. All six CPU unit tests also passed.
+
+The synchronized scratch microbenchmark compared A, a fresh 2 MiB tensor
+plus fill on the native allocator, against B, acquire plus the same fill.
+After 24 warm-ups per arm, three ABBA blocks of 512 calls per arm measured
+median 10.97 µs for A and 17.53 µs for B. The manager added 6.56 µs per call.
+The purpose here is bounded reusable memory and stream isolation. End-to-end
+performance must be checked independently by each consumer.

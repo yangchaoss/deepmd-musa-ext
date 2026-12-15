@@ -1,0 +1,97 @@
+{
+  "scope": "wheel discovery against SPI test double, real MUSA runtime and scratch acquisition only",
+  "wheel_sha256": "b4d96c9473e067871e664232cac09e790661e28b6359cbeb231f53c77249cfbe",
+  "date": "2026-12-15",
+  "discovery": [
+    {
+      "installed": false,
+      "eager_modules": []
+    },
+    {
+      "installed": true,
+      "eager_modules": []
+    }
+  ],
+  "runtime": {
+    "torch": "2.9.0",
+    "device": "musa:0",
+    "gpu": "MTT S5000",
+    "dispatch": "PrivateUse1",
+    "free_total": [
+      85195739136,
+      85813358592
+    ],
+    "distinct_streams": 2,
+    "reuse": {
+      "bytes": 2097152,
+      "peak_bytes": 6291456,
+      "external_bytes": 0,
+      "slots": 1,
+      "busy": 0,
+      "hits": 3095,
+      "refusals": 0,
+      "evictions": 2,
+      "pressure": false
+    },
+    "bytes_per_call": 2097152,
+    "iterations": 512,
+    "warmup": 24,
+    "arms_us": [
+      [
+        "A",
+        17.15012695058249
+      ],
+      [
+        "B",
+        17.420224594388856
+      ],
+      [
+        "B",
+        17.92428906810528
+      ],
+      [
+        "A",
+        10.675103339963243
+      ],
+      [
+        "A",
+        11.065650596719934
+      ],
+      [
+        "B",
+        17.55120320012793
+      ],
+      [
+        "B",
+        17.549953099660343
+      ],
+      [
+        "A",
+        10.871781341847964
+      ],
+      [
+        "A",
+        10.85139069800789
+      ],
+      [
+        "B",
+        17.504015431768494
+      ],
+      [
+        "B",
+        17.434211031286395
+      ],
+      [
+        "A",
+        11.241841775699868
+      ]
+    ],
+    "median_us": {
+      "A": 10.968715969283949,
+      "B": 17.526984265714418
+    },
+    "native_over_managed": 0.6258187833682551
+  },
+  "hardware": "one MTT S5000, same device for all arms",
+  "limitations": "Not training or a whole-model speedup."
+}

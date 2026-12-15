@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from typing import Any
 
 
+@lru_cache(maxsize=1)
 def _torch() -> Any:
     """Load the backend only on an explicit device request."""
     import torch
