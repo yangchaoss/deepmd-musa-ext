@@ -167,7 +167,8 @@ class FrameStore:
 
     @staticmethod
     def _bucket(edge_count: int) -> int:
-        return 0 if edge_count == 0 else 1 << (edge_count - 1).bit_length()
+        alignment = 1024
+        return 0 if edge_count == 0 else ((edge_count + alignment - 1) // alignment) * alignment
 
     def assemble(self, frame_ids: Sequence[int], *, edge_bucket: int | None = None) -> FrameBatch:
         ids = [int(value) for value in frame_ids]

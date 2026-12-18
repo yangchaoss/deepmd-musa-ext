@@ -20,7 +20,8 @@ optimizer, batch or runtime combinations fail during provider preflight.
 `deepmd_musa_ext.nano.frame_store.FrameStore` keeps fixed-size frame fields and
 prebuilt per-frame CSR on the selected device. `assemble(frame_ids)` gathers
 frames on device, concatenates their fields and local neighbor rows, and pads
-only the edge arrays to an optional bucket. `n_node` and the valid-edge mask
+only the edge arrays to an optional bucket (1024-edge alignment by default).
+`n_node` and the valid-edge mask
 preserve the real atom and edge counts. `auto1024_batch_size(108)` gives 10
 frames and `auto1024_batch_size(72)` gives 15 frames, both 1,080 atoms per
 batch. `build_periodic_csr` is a small-system reference builder for offline

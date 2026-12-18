@@ -35,7 +35,8 @@ class FrameStoreTests(unittest.TestCase):
             self.assertEqual(batch.n_node.tolist(), [natoms] * nframes)
             self.assertEqual(batch.atom_count, nframes * natoms)
             self.assertEqual(int(batch.edge_mask.sum()), nframes * natoms)
-            self.assertEqual(batch.edge_bucket, 1 << (batch.edge_count - 1).bit_length())
+            self.assertEqual(batch.edge_bucket % 1024, 0)
+            self.assertLess(batch.edge_bucket - batch.edge_count, 1024)
             self.assertFalse(batch.edge_mask[-1])
             self.assertEqual(int(batch.row_ptr[-1]), batch.edge_count)
 
@@ -49,6 +50,15 @@ class FrameStoreTests(unittest.TestCase):
         self.assertFalse(batch.edge_mask[1080:].any())
         self.assertEqual(batch.col_idx[1080:].tolist(), [0] * (2048 - 1080))
         self.assertEqual(int(batch.row_ptr[-1]), 1080)
+
+    def test_default_edge_bucket_limits_padding(self):
+        store = FrameStore(
+            {"atype": np.zeros((1, 3), dtype=np.int32)},
+            [csr_from_rows([[1, 2], [0], [0]])],
+        )
+        batch = store.assemble([0])
+        self.assertEqual(batch.edge_bucket, 1024)
+        self.assertLess(batch.edge_bucket - batch.edge_count, 1024)
 
     def test_periodic_csr_wraps(self):
         coord = np.asarray([[0.1, 0, 0], [9.9, 0, 0]], dtype=np.float64)
