@@ -25,6 +25,16 @@ against a recording registry, then runs the real device service. It does not
 claim to initialize a full DeePMD model. The recording registry does not
 replace the real integration test in the host repository.
 
+## MUSA AOTI export
+
+`dpa-musa-freeze CHECKPOINT OUTPUT` invokes the native `dp --pt-expt freeze`
+route after initializing the MUSA runtime. It loads the validated scratch and
+BMM compatibility adapters by their Python module names, checks their
+digests, and requires a clean export process with the validated torch 2.9.0 /
+Triton 3.6.0 ABI. Make the image-provided adapter modules importable on
+`PYTHONPATH`; the wheel does not contain those modules or vendor binaries.
+The adapters are export-process-only and must not be loaded by inference.
+
 ## Shared memory budget
 
 Host code can use `svc = resolve_provider("device", "musa")` from the

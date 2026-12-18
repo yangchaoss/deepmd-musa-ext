@@ -12,5 +12,8 @@ license = "LGPL-3.0-or-later"
 [project.entry-points."deepmd.pt_expt"]
 musa = "deepmd_musa_ext.bootstrap"
 
+[project.scripts]
+dpa-musa-freeze = "deepmd_musa_ext.export.aoti:main"
+
 [tool.setuptools.packages.find]
 include = ["deepmd_musa_ext*"]
