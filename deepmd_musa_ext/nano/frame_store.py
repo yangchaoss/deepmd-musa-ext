@@ -25,6 +25,8 @@ class CSRFrame:
     row_ptr: Any
     col_idx: Any
     shift: Any
+    source_order: Any = None
+    source_row_ptr: Any = None
 
 
 @dataclass(frozen=True)
@@ -41,10 +43,15 @@ class FrameBatch:
     edge_mask: Any
     edge_count: int
     edge_bucket: int
+    destination_order: Any
+    destination_row_ptr: Any
+    source_order: Any
+    source_row_ptr: Any
+    total_nodes: int
 
     @property
     def atom_count(self) -> int:
-        return int(sum(int(value) for value in self.n_node.tolist()))
+        return self.total_nodes
 
 
 def csr_from_rows(
@@ -66,10 +73,18 @@ def csr_from_rows(
                 raise ValueError("one image shift is required per neighbor")
             shift_rows.extend(shifts[i])
         row_ptr.append(len(col_idx))
+    row_array = np.asarray(row_ptr, dtype=np.int64)
+    col_array = np.asarray(col_idx, dtype=np.int32)
+    source_order = np.argsort(col_array, kind="stable").astype(np.int64)
+    source_row_ptr = np.searchsorted(
+        col_array[source_order], np.arange(len(rows) + 1, dtype=np.int64), side="left"
+    ).astype(np.int64)
     return CSRFrame(
-        np.asarray(row_ptr, dtype=np.int64),
-        np.asarray(col_idx, dtype=np.int32),
+        row_array,
+        col_array,
         np.asarray(shift_rows, dtype=np.int32).reshape(-1, 3),
+        source_order,
+        source_row_ptr,
     )
 
 
@@ -163,7 +178,37 @@ class FrameStore:
             for atom, (begin, end) in enumerate(zip(row_ptr[:-1], row_ptr[1:])):
                 if np.any(col_idx[int(begin) : int(end)] == atom):
                     raise ValueError("CSR must not contain self edges")
-            checked_frames.append(self._resident_csr(frame))
+            if frame.source_order is None or frame.source_row_ptr is None:
+                host_cols = self._host_array(frame.col_idx)
+                source_order = np.argsort(host_cols, kind="stable").astype(np.int64)
+                source_row_ptr = np.searchsorted(
+                    host_cols[source_order], np.arange(self.natoms + 1, dtype=np.int64),
+                    side="left",
+                ).astype(np.int64)
+            else:
+                host_cols = self._host_array(frame.col_idx)
+                source_order = np.asarray(self._host_array(frame.source_order), dtype=np.int64)
+                source_row_ptr = np.asarray(self._host_array(frame.source_row_ptr), dtype=np.int64)
+                if (
+                    source_order.shape != (len(col_idx),)
+                    or source_row_ptr.shape != (self.natoms + 1,)
+                    or sorted(source_order.tolist()) != list(range(len(col_idx)))
+                    or np.any(host_cols[source_order][1:] < host_cols[source_order][:-1])
+                    or not np.array_equal(
+                        source_row_ptr,
+                        np.searchsorted(
+                            host_cols[source_order],
+                            np.arange(self.natoms + 1, dtype=np.int64),
+                            side="left",
+                        ),
+                    )
+                ):
+                    raise ValueError("invalid source CSR ordering")
+            checked_frames.append(
+                self._resident_csr(
+                    CSRFrame(frame.row_ptr, frame.col_idx, frame.shift, source_order, source_row_ptr)
+                )
+            )
         self.csr_frames = tuple(checked_frames)
         for key, value in self.fields.items():
             if int(value.shape[0]) != self.nframes:
@@ -174,11 +219,19 @@ class FrameStore:
             return self._torch.as_tensor(value, device=self.device)
         return np.asarray(value)
 
+    @staticmethod
+    def _host_array(value: Any) -> np.ndarray:
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().numpy()
+        return np.asarray(value)
+
     def _resident_csr(self, frame: CSRFrame) -> CSRFrame:
         return CSRFrame(
             self._resident(frame.row_ptr),
             self._resident(frame.col_idx),
             self._resident(frame.shift),
+            self._resident(frame.source_order),
+            self._resident(frame.source_row_ptr),
         )
 
     @staticmethod
@@ -200,12 +253,16 @@ class FrameStore:
             row_parts = []
             cols = []
             shifts = []
+            source_orders = []
+            source_counts = []
             edge_offset = 0
             for frame_index, source_id in enumerate(ids):
                 frame = self.csr_frames[source_id]
                 row_parts.append(frame.row_ptr[:-1] + edge_offset)
                 cols.append(frame.col_idx + frame_index * self.natoms)
                 shifts.append(frame.shift)
+                source_orders.append(frame.source_order + edge_offset)
+                source_counts.append(frame.source_row_ptr[1:] - frame.source_row_ptr[:-1])
                 edge_offset += len(frame.col_idx)
             row_ptr = torch.cat((*row_parts, torch.as_tensor([edge_offset], device=self.device)))
             src = torch.repeat_interleave(
@@ -216,6 +273,8 @@ class FrameStore:
             shift = torch.cat(shifts) if shifts else torch.empty((0, 3), dtype=torch.int32, device=self.device)
             n_node = torch.full((len(ids),), self.natoms, dtype=torch.int32, device=self.device)
             ids_out = torch.as_tensor(ids, dtype=torch.int32, device=self.device)
+            source_order_valid = torch.cat(source_orders) if source_orders else torch.empty(0, dtype=torch.long, device=self.device)
+            source_node_counts = torch.cat(source_counts) if source_counts else torch.zeros(0, dtype=torch.long, device=self.device)
             mask = lambda n: torch.ones(n, dtype=torch.bool, device=self.device)
             zeros_src = lambda n: torch.zeros(n, dtype=src.dtype, device=self.device)
             zeros_col = lambda n: torch.zeros(n, dtype=col_idx.dtype, device=self.device)
@@ -226,12 +285,16 @@ class FrameStore:
             row_parts = []
             cols = []
             shifts = []
+            source_orders = []
+            source_counts = []
             edge_offset = 0
             for frame_index, source_id in enumerate(ids):
                 frame = self.csr_frames[source_id]
                 row_parts.append(frame.row_ptr[:-1] + edge_offset)
                 cols.append(frame.col_idx + frame_index * self.natoms)
                 shifts.append(frame.shift)
+                source_orders.append(frame.source_order + edge_offset)
+                source_counts.append(np.diff(frame.source_row_ptr))
                 edge_offset += len(frame.col_idx)
             row_ptr = np.concatenate((*row_parts, np.asarray([edge_offset], dtype=np.int64)))
             src = np.repeat(np.arange(len(row_ptr) - 1, dtype=np.int64), np.diff(row_ptr))
@@ -239,6 +302,8 @@ class FrameStore:
             shift = np.concatenate(shifts) if shifts else np.empty((0, 3), dtype=np.int32)
             n_node = np.full((len(ids),), self.natoms, dtype=np.int32)
             ids_out = index.astype(np.int32)
+            source_order_valid = np.concatenate(source_orders) if source_orders else np.empty(0, dtype=np.int64)
+            source_node_counts = np.concatenate(source_counts) if source_counts else np.zeros(0, dtype=np.int64)
             mask = lambda n: np.ones(n, dtype=np.bool_)
             zeros_src = lambda n: np.zeros(n, dtype=src.dtype)
             zeros_col = lambda n: np.zeros(n, dtype=col_idx.dtype)
@@ -260,9 +325,37 @@ class FrameStore:
             col_idx = self._concat(col_idx, zeros_col(pad))
             shift = self._concat(shift, zeros_shift(pad))
         edge_mask = self._concat(mask(edge_count), self._false_mask(pad))
+        total_nodes = len(ids) * self.natoms
+        if self._torch is not None:
+            destination_order = torch.arange(
+                capacity, dtype=torch.int64, device=self.device
+            )
+            destination_row_ptr = row_ptr.to(dtype=torch.int64)
+            source_order = torch.cat(
+                (
+                    source_order_valid,
+                    torch.arange(edge_count, capacity, dtype=torch.int64, device=self.device),
+                )
+            )
+            source_row_ptr = torch.cat(
+                (
+                    torch.zeros(1, dtype=torch.int64, device=self.device),
+                    torch.cumsum(source_node_counts.to(dtype=torch.int64), dim=0),
+                )
+            )
+        else:
+            destination_order = np.arange(capacity, dtype=np.int64)
+            destination_row_ptr = np.asarray(row_ptr, dtype=np.int64)
+            source_order = np.concatenate(
+                (source_order_valid, np.arange(edge_count, capacity, dtype=np.int64))
+            )
+            source_row_ptr = np.concatenate(
+                (np.zeros(1, dtype=np.int64), np.cumsum(source_node_counts, dtype=np.int64))
+            ).astype(np.int64)
         return FrameBatch(
             fields, ids_out, n_node, row_ptr, src, col_idx, shift, edge_mask,
-            edge_count, capacity,
+            edge_count, capacity, destination_order, destination_row_ptr,
+            source_order, source_row_ptr, total_nodes,
         )
 
     def _concat(self, left: Any, right: Any) -> Any:

@@ -2,7 +2,9 @@
 """CPU contract checks for the production DeePMD graph/loss adapter."""
 
 import dataclasses
+import types
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -74,6 +76,11 @@ class FakeDPA4C(torch.nn.Module):
             "edge_index": edge_index.detach().clone(),
             "edge_vec": edge_vec.detach().clone(),
             "edge_mask": edge_mask.detach().clone(),
+            "destination_order": destination_order.detach().clone(),
+            "destination_row_ptr": destination_row_ptr.detach().clone(),
+            "source_order": source_order.detach().clone(),
+            "source_row_ptr": source_row_ptr.detach().clone(),
+            "destination_sorted": destination_sorted,
             "topologies": topologies,
         }
         energy = edge_vec.square().sum() * self.T[23, 0] + self.other[0]
@@ -174,6 +181,11 @@ class DPA4CAdapterTests(unittest.TestCase):
         self.assertEqual(int(graph["edge_mask"].sum()), batch.edge_count)
         self.assertTrue(torch.all(graph["edge_vec"][~graph["edge_mask"]] == 0))
         self.assertEqual(graph["edge_index"][:, 0].tolist(), [1, 0])
+        self.assertTrue(graph["destination_sorted"])
+        self.assertTrue(torch.equal(graph["destination_order"], torch.arange(1024)))
+        self.assertTrue(torch.equal(graph["destination_row_ptr"], torch.as_tensor(batch.row_ptr)))
+        self.assertEqual(graph["source_order"][:4].tolist(), [1, 0, 3, 2])
+        self.assertEqual(graph["source_row_ptr"].tolist(), [0, 1, 2, 3, 4])
         torch.testing.assert_close(graph["edge_vec"][0], torch.tensor([-0.2, 0.0, 0.0], dtype=torch.float64))
         self.assertEqual(tuple(prediction["n_node"].tolist()), (2, 2))
         self.assertEqual(adapter.parameter_map["T"].shape, (119, 8))
@@ -230,6 +242,116 @@ class DPA4CAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "edge bucket arrays"):
             adapter.forward_csr_batch(malformed)
         self.assertIsNone(adapter.model.last_graph)
+
+    def test_malformed_reverse_csr_fails_closed_before_model_execution(self):
+        adapter, _ = self.make_adapter()
+        batch = make_batch(edge_bucket=1024)
+        malformed_order = batch.source_order.copy()
+        malformed_order[0], malformed_order[1] = malformed_order[1], malformed_order[0]
+        malformed = dataclasses.replace(batch, source_order=malformed_order)
+        with self.assertRaisesRegex(ValueError, "source CSR order"):
+            adapter.forward_csr_batch(malformed)
+        self.assertIsNone(adapter.model.last_graph)
+
+    def test_compiled_graph_lower_is_lazy_cached_and_receives_prebuilt_csr(self):
+        model = FakeDPA4C()
+        model.atomic_model = FakeAtomicModelWithoutTopologies()
+        calls = []
+
+        def compiler(actual_model, fparam, aparam, charge_spin, spin, **kwargs):
+            calls.append((actual_model, fparam, aparam, charge_spin, spin, kwargs))
+
+            def lower(atype, n_node, n_local, edge_index, edge_vec, edge_mask,
+                      destination_order, destination_row_ptr, source_order,
+                      source_row_ptr, fparam, aparam, charge_spin, spin):
+                return actual_model.forward_common_lower_graph(
+                    atype, n_node, n_local, edge_index, edge_vec, edge_mask,
+                    destination_order=destination_order,
+                    destination_row_ptr=destination_row_ptr,
+                    source_order=source_order,
+                    source_row_ptr=source_row_ptr,
+                    destination_sorted=True,
+                )
+
+            return lower, ()
+
+        adapter = DPA4CTrainingAdapter(
+            model,
+            FakeLoss(),
+            device="cpu",
+            learning_rate=1e-3,
+            compile_graph=True,
+            graph_compiler=compiler,
+        )
+        batch = make_batch(edge_bucket=1024)
+        first = adapter.forward_csr_batch(batch)
+        second = adapter.forward_csr_batch(batch)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], model)
+        self.assertEqual(tuple(first["n_node"].tolist()), (2, 2))
+        self.assertEqual(tuple(second["energy"].shape), (1, 1))
+        self.assertTrue(torch.equal(model.last_graph["destination_order"], torch.arange(1024)))
+
+    def test_compile_trace_uses_model_dtype_and_restores_deepmd_global(self):
+        training = types.ModuleType("deepmd.pt_expt.train.training")
+        training.GLOBAL_PT_FLOAT_PRECISION = torch.float64
+        observed = []
+        original_bmm = torch.bmm
+        original_matmul = torch.matmul
+        bmm_layouts = []
+        matmul_layouts = []
+
+        def recording_bmm(input, mat2, *, out=None):
+            bmm_layouts.append((input.is_contiguous(), mat2.is_contiguous()))
+            if out is None:
+                return original_bmm(input, mat2)
+            return original_bmm(input, mat2, out=out)
+
+        def recording_matmul(input, other, *, out=None):
+            if input.ndim == 3 and other.ndim == 3:
+                matmul_layouts.append((input.is_contiguous(), other.is_contiguous()))
+            if out is None:
+                return original_matmul(input, other)
+            return original_matmul(input, other, out=out)
+
+        def compile_lower(model, fparam, aparam, charge_spin, spin, **kwargs):
+            observed.append(training.GLOBAL_PT_FLOAT_PRECISION)
+            expanded = torch.ones((1, 2, 2)).expand(3, 2, 2)
+            torch.bmm(expanded, expanded)
+            torch.matmul(expanded, expanded)
+            return lambda *args: {}, ()
+
+        training._trace_and_compile_graph = compile_lower
+        deepmd = types.ModuleType("deepmd")
+        deepmd.__path__ = []
+        pt_expt = types.ModuleType("deepmd.pt_expt")
+        pt_expt.__path__ = []
+        train = types.ModuleType("deepmd.pt_expt.train")
+        train.__path__ = []
+        modules = {
+            "deepmd": deepmd,
+            "deepmd.pt_expt": pt_expt,
+            "deepmd.pt_expt.train": train,
+            "deepmd.pt_expt.train.training": training,
+        }
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4CFloat32(), FakeLoss(), device="cpu", learning_rate=1e-3
+        )
+        with patch.object(torch, "bmm", recording_bmm), patch.object(
+            torch, "matmul", recording_matmul
+        ):
+            with patch.dict("sys.modules", modules):
+                adapter._compiled_lower(
+                    {"fparam": None, "aparam": None, "charge_spin": None, "spin": None}
+                )
+            self.assertIs(torch.bmm, recording_bmm)
+            self.assertIs(torch.matmul, recording_matmul)
+        self.assertEqual(observed, [torch.float32])
+        self.assertIs(training.GLOBAL_PT_FLOAT_PRECISION, torch.float64)
+        self.assertEqual(bmm_layouts, [(True, True)])
+        self.assertIs(torch.bmm, original_bmm)
+        self.assertEqual(matmul_layouts, [(True, True)])
+        self.assertIs(torch.matmul, original_matmul)
 
     def test_graph_lower_allows_models_without_topology_builder(self):
         adapter, _ = self.make_adapter()

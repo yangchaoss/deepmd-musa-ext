@@ -28,8 +28,12 @@ only E-axis arrays to a multiple of 1,024. The valid mask excludes padding;
 FrameStore batch to the actual pt_expt model's `forward_common_lower_graph`
 and its native `EnergyLoss`. The comparison path uses the same model's
 `forward_ragged`; CSR edge order is `[neighbor, center]`, only E-axis padding
-is masked, and per-frame `n_node` values are unchanged. An image without the
-graph-lower API fails closed with `CSRGraphUnsupported`.
+is masked, both destination/source CSR views are prebuilt, and per-frame
+`n_node` values are unchanged. `from_config` uses DeePMD's compiled graph
+training lower by default (`compile_graph: true`); the same lower carries the
+force-loss double backward and uses the prebuilt CSR tensors. Set
+`compile_graph: false` only for an explicit eager diagnostic. A host without
+the required graph API or graph compile helper fails closed.
 
 The adapter requires all 17 trainable parameters, maps the complete `(119, 8)`
 table to `T`, and checks that the native `HybridMuonOptimizer` owns those same

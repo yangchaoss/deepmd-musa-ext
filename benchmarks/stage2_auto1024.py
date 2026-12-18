@@ -253,6 +253,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     ) and optimizer_compatible
     return {
         "device": str(device),
+        "csr_execution": (
+            "compiled_graph_lower" if bool(getattr(adapter, "compile_graph", False))
+            else "eager_graph_lower"
+        ),
         "torch_version": torch.__version__,
         "adapter": args.adapter,
         "baseline_method": "external E-card native auto:1024 reference",

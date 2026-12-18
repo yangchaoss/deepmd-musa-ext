@@ -91,6 +91,20 @@ class FrameStoreTests(unittest.TestCase):
         self.assertEqual(batch.n_node.tolist(), [3, 3])
         self.assertEqual(batch.atom_count, 6)
 
+    def test_prebuilds_both_csr_directions_and_keeps_padding_out_of_rows(self):
+        csr = csr_from_rows([[1, 2], [0], [0, 1]])
+        store = FrameStore(
+            {"atype": np.zeros((2, 3), dtype=np.int32)}, [csr, csr]
+        )
+        batch = store.assemble([0, 1], edge_bucket=1024)
+        self.assertEqual(batch.destination_order[:10].tolist(), list(range(10)))
+        self.assertEqual(batch.destination_row_ptr.tolist(), batch.row_ptr.tolist())
+        self.assertEqual(batch.source_order[:10].tolist(), [2, 3, 0, 4, 1, 7, 8, 5, 9, 6])
+        self.assertEqual(batch.source_row_ptr.tolist(), [0, 2, 4, 5, 7, 9, 10])
+        self.assertEqual(batch.source_order[batch.edge_count:].tolist(), list(range(10, 1024)))
+        self.assertEqual(batch.atom_count, 6)
+        self.assertEqual(batch.n_node.tolist(), [3, 3])
+
     def test_rejects_malformed_csr_frame(self):
         malformed = type("CSR", (), {
             "row_ptr": np.asarray([0, 2, 1, 1]),

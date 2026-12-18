@@ -31,6 +31,8 @@ class DPA4CTrainingAdapter:
         learning_rate: float,
         expected_parameter_count: int = 17,
         optimizer: Any = None,
+        compile_graph: bool = False,
+        graph_compiler: Any = None,
     ) -> None:
         import torch
 
@@ -56,7 +58,7 @@ class DPA4CTrainingAdapter:
             raise ValueError("the full 119x8 element table must be a unique trainable parameter")
         self.model_dtype = table_matches[0][1].dtype
         self.model.to(dtype=self.model_dtype)
-        self._install_musa_float64_mask_compat()
+        self._install_musa_mask_compat()
         self.parameter_map = {
             ("T" if tuple(value.shape) == (119, 8) else name): value
             for name, value in params
@@ -66,15 +68,21 @@ class DPA4CTrainingAdapter:
         self._trainable = tuple(value for _, value in params)
         self.optimizer = optimizer
         self.optimizer_receipt = self._check_optimizer(optimizer)
+        self.compile_graph = bool(compile_graph)
+        self._graph_compiler = graph_compiler
+        self._compiled_graph_lower = None
+        self._compiled_task_buffer_order: tuple[str, ...] = ()
+        self._validated_batches: dict[int, Any] = {}
+        self._validated_flat_inputs: dict[int, tuple[Any, Any]] = {}
 
-    def _install_musa_float64_mask_compat(self) -> None:
-        """Avoid the legacy MUSA FP64 ternary mask on compact single-rank batches.
+    def _install_musa_mask_compat(self) -> None:
+        """Avoid MUSA ternary masking and data-dependent guards during graph trace.
 
         Stage 2 always presents the complete flat node axis and passes
-        ``n_local == n_node``. For FP64 outputs, use an equivalent masked
-        multiply when rows are excluded; older MUSA builds reject the upstream
-        FP64 ``torch.where`` call, while the preceding integer type guard stays
-        supported.
+        ``n_local == n_node``. Floating outputs use multiplication by the
+        boolean row mask, which is traceable and supported by MUSA. Nonfinite
+        values remain nonfinite under multiplication and therefore still fail
+        the downstream loss instead of being hidden by masking.
         """
         if self.device.type != "musa":
             return
@@ -100,20 +108,12 @@ class DPA4CTrainingAdapter:
                 atom_mask = xp.logical_and(
                     atom_mask, owner.atom_excl.build_type_exclude_mask(safe_atype)
                 )
-            all_real = bool(torch.all(atom_mask).item())
             lead = atom_mask.shape
             for key, output in ret_dict.items():
                 trailing = math.prod(output.shape[len(lead) :])
                 flat = xp.reshape(output, (*lead, trailing))
-                if flat.dtype == torch.float64:
-                    # The finite guard preserves torch.where's zeroing
-                    # semantics without allowing NaN * 0 to escape as NaN.
-                    if not all_real:
-                        if not bool(torch.isfinite(flat).all().item()):
-                            raise CSRGraphUnsupported(
-                                "cannot replace the MUSA FP64 mask on nonfinite outputs"
-                            )
-                        flat = flat * atom_mask[..., None].to(dtype=flat.dtype)
+                if flat.is_floating_point():
+                    flat = flat * atom_mask[..., None].to(dtype=flat.dtype)
                 else:
                     flat = xp.where(atom_mask[..., None], flat, xp.zeros_like(flat))
                 ret_dict[key] = xp.reshape(flat, output.shape)
@@ -148,6 +148,7 @@ class DPA4CTrainingAdapter:
             device=device,
             learning_rate=trainer.scheduler.get_last_lr()[0],
             optimizer=trainer.optimizer,
+            compile_graph=False,
         )
 
     @classmethod
@@ -195,7 +196,12 @@ class DPA4CTrainingAdapter:
             else cls._make_hybrid_muon(model, optimizer_options, learning_rate)
         )
         return cls(
-            model, loss, device=device, learning_rate=learning_rate, optimizer=optimizer
+            model,
+            loss,
+            device=device,
+            learning_rate=learning_rate,
+            optimizer=optimizer,
+            compile_graph=bool(config.get("compile_graph", True)),
         )
 
     @staticmethod
@@ -273,8 +279,11 @@ class DPA4CTrainingAdapter:
         counts = torch.as_tensor(n_node, device=self.device, dtype=torch.long).reshape(-1)
         atype = atype.reshape(-1)
         coord = coord.reshape(-1, 3)
-        if int(counts.sum().item()) != int(atype.numel()) or int(atype.numel()) != int(coord.shape[0]):
-            raise ValueError("n_node, atype, and coord disagree on the concatenated node count")
+        cached = self._validated_flat_inputs.get(id(fields))
+        if cached is None or cached[0] is not fields or cached[1] is not n_node:
+            if int(counts.sum().item()) != int(atype.numel()) or int(atype.numel()) != int(coord.shape[0]):
+                raise ValueError("n_node, atype, and coord disagree on the concatenated node count")
+            self._validated_flat_inputs[id(fields)] = (fields, n_node)
         box_value = fields.get("box", fields.get("cell"))
         box = None if box_value is None else torch.as_tensor(box_value, device=self.device, dtype=coord.dtype).reshape(-1, 3, 3)
         optional = {}
@@ -300,6 +309,219 @@ class DPA4CTrainingAdapter:
             raise CSRGraphUnsupported("model has no native ragged forward for a multi-frame batch")
         return forward(**inputs)
 
+    def _validate_csr_batch(
+        self,
+        batch: Any,
+        atype: Any,
+        edge_src: Any,
+        col_idx: Any,
+        mask: Any,
+        row_ptr: Any,
+        destination_order: Any,
+        destination_row_ptr: Any,
+        source_order: Any,
+        source_row_ptr: Any,
+        shift: Any,
+        box: Any,
+    ) -> None:
+        torch = self.torch
+        nodes = int(batch.atom_count)
+        edges = int(batch.edge_count)
+        capacity = int(batch.edge_bucket)
+        if nodes != atype.numel() or edges < 0 or capacity < edges:
+            raise ValueError("FrameStore node or edge counts are inconsistent")
+        if (
+            edge_src.numel() != capacity
+            or col_idx.numel() != capacity
+            or shift.shape != (capacity, 3)
+            or mask.numel() != capacity
+            or int(mask.sum().item()) != edges
+            or row_ptr.shape != (nodes + 1,)
+            or int(row_ptr[0].item()) != 0
+            or int(row_ptr[-1].item()) != edges
+            or bool(torch.any(row_ptr[1:] < row_ptr[:-1]))
+        ):
+            raise ValueError("edge bucket arrays disagree with the FrameStore receipt")
+        expected_src = torch.repeat_interleave(
+            torch.arange(nodes, device=self.device), row_ptr[1:] - row_ptr[:-1]
+        )
+        if expected_src.numel() != edges or not torch.equal(edge_src[:edges], expected_src):
+            raise ValueError("FrameStore edge_src does not match the concatenated CSR")
+        if edges and (
+            bool(torch.any(col_idx[:edges] < 0))
+            or bool(torch.any(col_idx[:edges] >= nodes))
+        ):
+            raise ValueError("FrameStore CSR neighbor is outside the concatenated node axis")
+        if (
+            destination_order.shape != (capacity,)
+            or destination_row_ptr.shape != (nodes + 1,)
+            or source_order.shape != (capacity,)
+            or source_row_ptr.shape != (nodes + 1,)
+            or not torch.equal(destination_row_ptr, row_ptr)
+            or not torch.equal(
+                destination_order,
+                torch.arange(capacity, device=self.device, dtype=torch.long),
+            )
+        ):
+            raise ValueError("FrameStore destination CSR ordering is invalid")
+        source_key = torch.where(mask, col_idx, torch.full_like(col_idx, nodes))
+        if capacity:
+            if not torch.equal(
+                torch.sort(source_order).values,
+                torch.arange(capacity, device=self.device, dtype=torch.long),
+            ):
+                raise ValueError("FrameStore source order is not a permutation")
+            ordered_source = source_key.index_select(0, source_order)
+            if bool(torch.any(ordered_source[1:] < ordered_source[:-1])):
+                raise ValueError("FrameStore source CSR order is not sorted")
+        else:
+            ordered_source = source_key
+        expected_source_ptr = torch.searchsorted(
+            ordered_source,
+            torch.arange(nodes + 1, device=self.device, dtype=torch.long),
+            right=False,
+        )
+        if not torch.equal(source_row_ptr, expected_source_ptr):
+            raise ValueError("FrameStore source row pointers do not match its order")
+        if box is None and edges and bool(torch.any(shift[:edges] != 0)):
+            raise ValueError("periodic CSR shifts require a cell")
+    def _compiled_lower(self, inputs: Mapping[str, Any]):
+        if self._compiled_graph_lower is not None:
+            return self._compiled_graph_lower
+        compiler = self._graph_compiler
+        precision_module = None
+        previous_precision = None
+        if compiler is None:
+            try:
+                import deepmd.pt_expt.train.training as training
+            except (ImportError, AttributeError) as exc:
+                raise CSRGraphUnsupported(
+                    "installed DeePMD lacks the R1-E graph compile helper"
+                ) from exc
+            compiler = training._trace_and_compile_graph
+            # R1-E traces with GLOBAL_PT_FLOAT_PRECISION. On the F image that
+            # global defaults to FP64 while the loaded DPA4C table is FP32;
+            # MUSA does not implement DOUBLE BMM. Match the synthetic trace to
+            # the actual model dtype and restore the process setting afterwards.
+            precision_module = training
+            previous_precision = training.GLOBAL_PT_FLOAT_PRECISION
+            training.GLOBAL_PT_FLOAT_PRECISION = self.model_dtype
+        original_bmm = self.torch.bmm
+        original_matmul = self.torch.matmul
+
+        def bmm_with_supported_strides(input: Any, mat2: Any, *, out: Any = None):
+            input = input.contiguous()
+            mat2 = mat2.contiguous()
+            if out is None:
+                return original_bmm(input, mat2)
+            return original_bmm(input, mat2, out=out)
+
+        def matmul_with_supported_strides(input: Any, other: Any, *, out: Any = None):
+            if getattr(input, "ndim", None) == 3 and getattr(other, "ndim", None) == 3:
+                input = input.contiguous()
+                other = other.contiguous()
+            if out is None:
+                return original_matmul(input, other)
+            return original_matmul(input, other, out=out)
+
+        # The MUSA backend can receive zero leading/inner strides from expanded
+        # model tensors and rejects them as ldb=0. The traced graph records these
+        # materializations for both torch.bmm and batched torch.matmul; restore
+        # the process-global functions immediately afterwards.
+        self.torch.bmm = bmm_with_supported_strides
+        self.torch.matmul = matmul_with_supported_strides
+        try:
+            compiled, task_buffer_order = compiler(
+                self.model,
+                inputs["fparam"],
+                inputs["aparam"],
+                inputs["charge_spin"],
+                inputs["spin"],
+                compile_opts=None,
+                task_buffers=None,
+            )
+        finally:
+            self.torch.bmm = original_bmm
+            self.torch.matmul = original_matmul
+            if precision_module is not None:
+                precision_module.GLOBAL_PT_FLOAT_PRECISION = previous_precision
+        if not callable(compiled):
+            raise CSRGraphUnsupported("graph compile helper returned a non-callable lower")
+        self._compiled_task_buffer_order = tuple(task_buffer_order)
+        self._compiled_graph_lower = compiled
+        return compiled
+
+    def _compiled_task_buffers(self) -> tuple[Any, ...]:
+        atomic_model = getattr(self.model, "atomic_model", None)
+        get_fitting = getattr(self.model, "get_fitting_net", None)
+        values = []
+        for name in self._compiled_task_buffer_order:
+            if name.startswith("am/"):
+                buffers = getattr(atomic_model, "_buffers", {})
+                value = buffers.get(name[3:])
+            else:
+                if not callable(get_fitting):
+                    raise CSRGraphUnsupported(
+                        f"compiled graph requires unavailable fitting buffer {name!r}"
+                    )
+                value = getattr(get_fitting(), name, None)
+            if not isinstance(value, self.torch.Tensor):
+                raise CSRGraphUnsupported(
+                    f"compiled graph task buffer {name!r} is unavailable"
+                )
+            values.append(value)
+        return tuple(values)
+
+    def _forward_compiled_graph(
+        self,
+        inputs: Mapping[str, Any],
+        atype: Any,
+        n_node: Any,
+        edge_index: Any,
+        edge_vec: Any,
+        mask: Any,
+        destination_order: Any,
+        destination_row_ptr: Any,
+        source_order: Any,
+        source_row_ptr: Any,
+        topologies: Any,
+    ):
+        torch = self.torch
+        compiled = self._compiled_lower(inputs)
+        if topologies:
+            from deepmd.dpmodel.utils.neighbor_graph import flatten_topologies
+
+            topology_values = flatten_topologies(topologies)
+        else:
+            topology_values = ()
+        edge_leaf = edge_vec.detach().requires_grad_(True)
+        spin = inputs["spin"]
+        if spin is not None:
+            spin = spin.detach().requires_grad_(True)
+        prediction = compiled(
+            atype,
+            n_node,
+            n_node,
+            edge_index,
+            edge_leaf,
+            mask,
+            destination_order,
+            destination_row_ptr,
+            source_order,
+            source_row_ptr,
+            inputs["fparam"],
+            inputs["aparam"],
+            inputs["charge_spin"],
+            spin,
+            *topology_values,
+            *self._compiled_task_buffers(),
+        )
+        if not isinstance(prediction, Mapping) or not {"energy", "force"}.issubset(prediction):
+            raise CSRGraphUnsupported("compiled graph lower did not return energy and force")
+        prediction = dict(prediction)
+        prediction["n_node"] = n_node
+        return prediction
+
     def forward_csr_batch(self, batch: Any):
         torch = self.torch
         forward = getattr(self.model, "forward_common_lower_graph", None)
@@ -311,28 +533,37 @@ class DPA4CTrainingAdapter:
         col_idx = torch.as_tensor(batch.col_idx, device=self.device, dtype=torch.long)
         shift = torch.as_tensor(batch.shift, device=self.device, dtype=coord.dtype).reshape(-1, 3)
         mask = torch.as_tensor(batch.edge_mask, device=self.device, dtype=torch.bool).reshape(-1)
-        if (
-            edge_src.numel() != batch.edge_bucket
-            or col_idx.numel() != batch.edge_bucket
-            or shift.shape != (batch.edge_bucket, 3)
-            or mask.numel() != batch.edge_bucket
-            or int(mask.sum().item()) != batch.edge_count
-        ):
-            raise ValueError("edge bucket arrays disagree with the FrameStore receipt")
         row_ptr = torch.as_tensor(batch.row_ptr, device=self.device, dtype=torch.long)
-        expected_src = torch.repeat_interleave(
-            torch.arange(atype.numel(), device=self.device), row_ptr[1:] - row_ptr[:-1]
+        destination_order = torch.as_tensor(
+            batch.destination_order, device=self.device, dtype=torch.long
         )
-        if expected_src.numel() != batch.edge_count or not torch.equal(edge_src[: batch.edge_count], expected_src):
-            raise ValueError("FrameStore edge_src does not match the concatenated CSR")
-        if batch.edge_count and (
-            bool(torch.any(col_idx[: batch.edge_count] < 0))
-            or bool(torch.any(col_idx[: batch.edge_count] >= atype.numel()))
-        ):
-            raise ValueError("FrameStore CSR neighbor is outside the concatenated node axis")
+        destination_row_ptr = torch.as_tensor(
+            batch.destination_row_ptr, device=self.device, dtype=torch.long
+        )
+        source_order = torch.as_tensor(
+            batch.source_order, device=self.device, dtype=torch.long
+        )
+        source_row_ptr = torch.as_tensor(
+            batch.source_row_ptr, device=self.device, dtype=torch.long
+        )
+        batch_key = id(batch)
+        if self._validated_batches.get(batch_key) is not batch:
+            self._validate_csr_batch(
+                batch,
+                atype,
+                edge_src,
+                col_idx,
+                mask,
+                row_ptr,
+                destination_order,
+                destination_row_ptr,
+                source_order,
+                source_row_ptr,
+                shift,
+                box,
+            )
+            self._validated_batches[batch_key] = batch
         if box is None:
-            if bool(torch.any(shift[: batch.edge_count] != 0)):
-                raise ValueError("periodic CSR shifts require a cell")
             image = torch.zeros_like(shift)
         else:
             node_frame = torch.repeat_interleave(
@@ -345,7 +576,7 @@ class DPA4CTrainingAdapter:
         safe_center = edge_src.clamp(0, max(atype.numel() - 1, 0))
         safe_neighbor = col_idx.clamp(0, max(atype.numel() - 1, 0))
         edge_vec = coord.index_select(0, safe_neighbor) - coord.index_select(0, safe_center) + image
-        edge_vec = torch.where(mask[:, None], edge_vec, torch.zeros_like(edge_vec))
+        edge_vec = edge_vec * mask[:, None].to(dtype=edge_vec.dtype)
         edge_index = torch.stack((safe_neighbor, safe_center), dim=0)
         atomic_model = self.model.atomic_model
         pair_excl = getattr(atomic_model, "pair_excl", None)
@@ -362,6 +593,11 @@ class DPA4CTrainingAdapter:
             "charge_spin": inputs["charge_spin"],
             "spin": inputs["spin"],
             "topologies": topologies,
+            "destination_order": destination_order,
+            "destination_row_ptr": destination_row_ptr,
+            "source_order": source_order,
+            "source_row_ptr": source_row_ptr,
+            "destination_sorted": True,
         }
         try:
             signature = inspect.signature(forward)
@@ -381,6 +617,20 @@ class DPA4CTrainingAdapter:
                 raise CSRGraphUnsupported(
                     f"graph-lower API cannot accept required input {name!r}"
                 )
+        if self.compile_graph:
+            return self._forward_compiled_graph(
+                inputs,
+                atype,
+                n_node,
+                edge_index,
+                edge_vec,
+                mask,
+                destination_order,
+                destination_row_ptr,
+                source_order,
+                source_row_ptr,
+                topologies,
+            )
         raw = forward(
             atype, n_node, n_node, edge_index, edge_vec, mask, **forward_kwargs
         )
