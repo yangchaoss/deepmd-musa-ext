@@ -17,6 +17,7 @@ Each NPZ contains at least ``atype``, ``coord``, ``cell``, ``energy``,
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib
 import json
 import statistics
@@ -97,16 +98,39 @@ def _forward(adapter: Any, mode: str, batch: Any):
     return adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
 
 
-def _measure(torch: Any, adapter: Any, mode: str, batch: Any, warmup: int, steps: int):
+def _training_loss(adapter: Any, prediction: Any, batch: Any, component: str):
+    if component == "combined":
+        return adapter.training_loss(prediction, batch)
+    return adapter.training_loss(
+        prediction,
+        batch,
+        find_energy=component == "energy",
+        find_force=component == "force",
+    )
+
+
+def _measure(
+    torch: Any,
+    adapter: Any,
+    mode: str,
+    batch: Any,
+    warmup: int,
+    steps: int,
+    *,
+    optimizer_step: bool,
+    loss_component: str,
+):
     samples = []
     for step in range(warmup + steps):
         adapter.zero_grad(set_to_none=True)
         started = time.perf_counter()
         prediction = _forward(adapter, mode, batch)
-        loss = adapter.training_loss(prediction, batch)
+        loss = _training_loss(adapter, prediction, batch, loss_component)
         if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
             raise TypeError("training_loss must return one scalar tensor")
         loss.backward()
+        if optimizer_step:
+            adapter.optimizer.step()
         torch.musa.synchronize()
         elapsed = time.perf_counter() - started
         if step >= warmup:
@@ -134,17 +158,46 @@ def _compare_gradients(left: dict[str, Any], right: dict[str, Any]) -> dict[str,
     if set(left) != set(right):
         raise ValueError("native and CSR parameter gradient names differ")
     deltas = []
+    per_parameter = {}
     for name in left:
         if left[name].shape != right[name].shape:
             raise ValueError(f"native and CSR gradient shape differs for {name}")
-        deltas.append((right[name] - left[name]).reshape(-1))
+        delta = (right[name] - left[name]).reshape(-1)
+        deltas.append(delta)
+        per_parameter[name] = {
+            "max_abs_difference": float(delta.abs().max().item()),
+            "rms_difference": float(delta.square().mean().sqrt().item()),
+            "reference_rms": float(left[name].reshape(-1).square().mean().sqrt().item()),
+        }
     joined = __import__("torch").cat(deltas)
     return {
         "parameter_tensors": len(left),
         "max_abs_difference": float(joined.abs().max().item()),
         "rms_difference": float(joined.square().mean().sqrt().item()),
         "elements": int(joined.numel()),
+        "per_parameter": per_parameter,
     }
+
+
+def _snapshot_train_state(adapter: Any):
+    model_state = {
+        name: value.detach().clone()
+        for name, value in adapter.model.state_dict().items()
+    }
+    optimizer_state = (
+        copy.deepcopy(adapter.optimizer.state_dict())
+        if adapter.optimizer is not None
+        else None
+    )
+    return model_state, optimizer_state
+
+
+def _restore_train_state(adapter: Any, snapshot: Any) -> None:
+    model_state, optimizer_state = snapshot
+    adapter.model.load_state_dict(model_state, strict=True)
+    if optimizer_state is not None:
+        adapter.optimizer.load_state_dict(copy.deepcopy(optimizer_state))
+    adapter.zero_grad(set_to_none=True)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -155,6 +208,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("this benchmark must run on a MUSA S5000 device")
     torch.musa.set_device(device)
     adapter = _factory(args.adapter, device=device, config_path=args.adapter_config)
+    try:
+        return _run_with_adapter(args, device, torch, adapter)
+    finally:
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            close()
+
+
+def _run_with_adapter(
+    args: argparse.Namespace, device: Any, torch: Any, adapter: Any
+) -> dict[str, Any]:
     required_methods = (
         "forward_csr_batch", "forward_native_batch", "training_loss",
         "zero_grad", "parameters",
@@ -175,6 +239,33 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     if not optimizer_compatible and not args.allow_missing_hybrid_muon:
         raise TypeError("adapter must verify native HybridMuon owns the exact 17 model parameters")
+    if args.input_108 is None and args.input_72 is None:
+        raise ValueError("supply --input-108, --input-72, or both")
+    initial_state = _snapshot_train_state(adapter)
+    optimizer_step_status = (
+        "SKIPPED_BACKWARD_ONLY" if optimizer_compatible and args.backward_only
+        else "NOT_CONFIGURED"
+    )
+    optimizer_step_error = None
+    if optimizer_compatible and not args.backward_only:
+        probe_path = args.input_108 or args.input_72
+        probe_natoms = 108 if args.input_108 is not None else 72
+        probe_frames = 10 if probe_natoms == 108 else 15
+        probe_store = _load_store(probe_path, probe_natoms, device)
+        probe_batch = probe_store.assemble(range(probe_frames))
+        try:
+            adapter.zero_grad(set_to_none=True)
+            probe_prediction = _forward(adapter, "csr", probe_batch)
+            adapter.training_loss(probe_prediction, probe_batch).backward()
+            adapter.optimizer.step()
+            torch.musa.synchronize()
+            optimizer_step_status = "PASS"
+        except Exception as exc:
+            optimizer_step_status = "FAIL"
+            optimizer_step_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            _restore_train_state(adapter, initial_state)
+    include_optimizer_step = optimizer_step_status == "PASS" and not args.backward_only
 
     cases = ((108, args.input_108), (72, args.input_72))
     results = []
@@ -185,11 +276,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         store = _load_store(path, natoms, device)
         if store.nframes < nframes:
             raise ValueError(f"{path}: need at least {nframes} prebuilt frames")
-        batch = store.assemble(range(nframes))
+        aligned_batch = store.assemble(range(nframes))
+        batch = (
+            store.assemble(range(nframes), edge_bucket=aligned_batch.edge_count)
+            if args.edge_bucket_mode == "exact"
+            else aligned_batch
+        )
         if batch.atom_count != 1080 or len(batch.n_node) != nframes:
             raise ValueError("auto:1024 batch assembly changed its native node count")
 
+        _restore_train_state(adapter, initial_state)
         native_out = adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
+        _restore_train_state(adapter, initial_state)
         csr_out = adapter.forward_csr_batch(batch)
         if not isinstance(native_out, dict) or not isinstance(csr_out, dict):
             raise TypeError("both forward paths must return an energy/force mapping")
@@ -201,16 +299,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             for key in ("energy", "force")
         }
 
-        adapter.zero_grad(set_to_none=True)
+        _restore_train_state(adapter, initial_state)
         native_prediction = _forward(adapter, "native", batch)
-        native_loss = adapter.training_loss(native_prediction, batch)
+        native_loss = _training_loss(adapter, native_prediction, batch, args.loss_component)
         native_loss.backward()
         torch.musa.synchronize()
         native_gradients = _gradients(adapter)
 
-        adapter.zero_grad(set_to_none=True)
+        _restore_train_state(adapter, initial_state)
         csr_prediction = _forward(adapter, "csr", batch)
-        csr_loss = adapter.training_loss(csr_prediction, batch)
+        csr_loss = _training_loss(adapter, csr_prediction, batch, args.loss_component)
         csr_loss.backward()
         torch.musa.synchronize()
         csr_gradients = _gradients(adapter)
@@ -218,8 +316,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if tuple(table.grad.shape) != tuple(table.shape):
             raise RuntimeError("CSR path did not produce the full 119-row T param.grad")
 
-        native_seconds = _measure(torch, adapter, "native", batch, args.warmup, args.steps)
-        csr_seconds = _measure(torch, adapter, "csr", batch, args.warmup, args.steps)
+        _restore_train_state(adapter, initial_state)
+        native_seconds = _measure(
+            torch, adapter, "native", batch, args.warmup, args.steps,
+            optimizer_step=include_optimizer_step,
+            loss_component=args.loss_component,
+        )
+        _restore_train_state(adapter, initial_state)
+        csr_seconds = _measure(
+            torch, adapter, "csr", batch, args.warmup, args.steps,
+            optimizer_step=include_optimizer_step,
+            loss_component=args.loss_component,
+        )
+        _restore_train_state(adapter, initial_state)
         atoms = batch.atom_count
         csr_rate = atoms / csr_seconds
         native_rate = atoms / native_seconds
@@ -234,6 +343,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "same_device_speedup": csr_rate / native_rate,
             "external_e_baseline_atoms_per_s": args.baseline_atoms_per_second,
             "speedup_vs_external_e_baseline": csr_rate / args.baseline_atoms_per_second,
+            "hybrid_muon_baseline_atoms_per_s": args.hybrid_muon_baseline_atoms_per_second,
+            "speedup_vs_hybrid_muon_baseline": (
+                csr_rate / args.hybrid_muon_baseline_atoms_per_second
+            ),
             "max_abs_output_difference": output_diff,
             "native_loss": float(native_loss.detach().item()),
             "csr_loss": float(csr_loss.detach().item()),
@@ -241,7 +354,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "gradient_comparison": gradient_diff,
             "gradient_atol": args.gradient_atol,
             "gradient_gate": "PASS" if gradient_diff["max_abs_difference"] < args.gradient_atol else "FAIL",
-            "optimizer_step_included": False,
+            "optimizer_step_included": include_optimizer_step,
+            "edge_bucket_mode": args.edge_bucket_mode,
+            "loss_component": args.loss_component,
+            "bmm_stride_fixes": list(getattr(adapter, "_bmm_stride_fixes", ())),
         })
 
     if not results:
@@ -250,7 +366,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         row["speedup_vs_external_e_baseline"] >= args.target_speedup
         and row["gradient_gate"] == "PASS"
         for row in results
-    ) and optimizer_compatible
+    ) and optimizer_compatible and optimizer_step_status == "PASS"
     return {
         "device": str(device),
         "csr_execution": (
@@ -259,20 +375,31 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         ),
         "torch_version": torch.__version__,
         "adapter": args.adapter,
-        "baseline_method": "external E-card native auto:1024 reference",
+        "baseline_method": "R1-E native auto:1024 Adam and HybridMuon references",
         "baseline_atoms_per_second": args.baseline_atoms_per_second,
+        "hybrid_muon_baseline_atoms_per_second": args.hybrid_muon_baseline_atoms_per_second,
         "target_speedup": args.target_speedup,
         "gradient_atol": args.gradient_atol,
+        "loss_component": args.loss_component,
         "hybrid_muon_compatibility": {
             **(optimizer_receipt or {}),
-            "status": "PASS" if optimizer_compatible else "UNAVAILABLE",
+            "status": (
+                "PASS" if optimizer_compatible and optimizer_step_status == "PASS"
+                else "FAIL" if optimizer_compatible else "UNAVAILABLE"
+            ),
             "reason": None if optimizer_compatible else "native HybridMuon route API was not verified",
-            "optimizer_step_executed": False,
+            "optimizer_step_executed": optimizer_step_status == "PASS",
+            "optimizer_step_status": optimizer_step_status,
+            "optimizer_step_error": optimizer_step_error,
             "gradient_handoff": "native full-shape param.grad",
         },
         "warmup_steps": args.warmup,
         "measured_steps": args.steps,
-        "scope": "same-process model forward + training loss + backward; no optimizer step",
+        "scope": (
+            "same-process model forward + training loss + backward + HybridMuon step"
+            if include_optimizer_step
+            else "same-process model forward + training loss + backward"
+        ),
         "results": results,
         "target_gate": "PASS" if passed else "FAIL",
     }
@@ -286,8 +413,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input-72", type=Path, help="A01 72-atom frame/CSR NPZ")
     parser.add_argument("--device", default="musa:0")
     parser.add_argument("--baseline-atoms-per-second", type=float, default=7900.0)
+    parser.add_argument("--hybrid-muon-baseline-atoms-per-second", type=float, default=12611.0)
     parser.add_argument("--target-speedup", type=float, default=5.0)
     parser.add_argument("--gradient-atol", type=float, default=1.0e-5)
+    parser.add_argument(
+        "--edge-bucket-mode", choices=("aligned", "exact"), default="aligned",
+        help="use the normal aligned E bucket or disable E padding for gradient diagnosis",
+    )
+    parser.add_argument(
+        "--backward-only", action="store_true",
+        help="benchmark forward/backward without including the configured optimizer step",
+    )
+    parser.add_argument(
+        "--loss-component", choices=("combined", "energy", "force"), default="combined",
+        help="select native EnergyLoss terms for gradient diagnosis; combined is the training objective",
+    )
     parser.add_argument(
         "--allow-missing-hybrid-muon",
         action="store_true",
@@ -297,7 +437,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--output", type=Path, default=Path("stage2-auto1024-result.json"))
     args = parser.parse_args(argv)
-    if args.steps < 1 or args.warmup < 0 or args.baseline_atoms_per_second <= 0 or args.target_speedup <= 0 or args.gradient_atol <= 0:
+    if (args.steps < 1 or args.warmup < 0 or args.baseline_atoms_per_second <= 0
+            or args.hybrid_muon_baseline_atoms_per_second <= 0
+            or args.target_speedup <= 0 or args.gradient_atol <= 0):
         parser.error("steps, baseline, target and gradient tolerance must be positive; warmup cannot be negative")
     try:
         result = run(args)
@@ -311,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
             f"native={row['native_forward_backward_atoms_per_s']:.1f} atoms/s "
             f"same-device={row['same_device_speedup']:.2f}x "
             f"E-baseline={row['speedup_vs_external_e_baseline']:.2f}x "
+            f"HM-baseline={row['speedup_vs_hybrid_muon_baseline']:.2f}x "
             f"valid_E={row['valid_edges']} bucket_E={row['edge_bucket']}"
         )
     print(f"target {result['target_speedup']:.1f}x: {result['target_gate']}; report={args.output}")

@@ -52,6 +52,15 @@ class FrameStoreTests(unittest.TestCase):
         self.assertEqual(batch.edge_src[1080:].tolist(), [0] * (2048 - 1080))
         self.assertEqual(int(batch.row_ptr[-1]), 1080)
 
+    def test_exact_edge_capacity_disables_padding_without_atom_axis_changes(self):
+        store = self.make_store(10, 108)
+        batch = store.assemble(range(10), edge_bucket=1080)
+        self.assertEqual(batch.edge_count, 1080)
+        self.assertEqual(batch.edge_bucket, 1080)
+        self.assertTrue(batch.edge_mask.all())
+        self.assertEqual(batch.atom_count, 1080)
+        self.assertEqual(batch.n_node.tolist(), [108] * 10)
+
     def test_default_edge_bucket_limits_padding(self):
         store = FrameStore(
             {"atype": np.zeros((1, 3), dtype=np.int32)},

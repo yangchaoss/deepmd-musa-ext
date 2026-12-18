@@ -35,16 +35,24 @@ force-loss double backward and uses the prebuilt CSR tensors. Set
 `compile_graph: false` only for an explicit eager diagnostic. A host without
 the required graph API or graph compile helper fails closed.
 
+On MUSA, the first compiled lower installs a narrow Inductor `extern_kernels.bmm`
+shim that repairs zero strides on singleton axes with a no-copy metadata view
+and materializes true expanded broadcasts. Keep the adapter alive through
+`loss.backward()` and call `adapter.close()` after the final backward to restore
+the process-global hook.
+
 The adapter requires all 17 trainable parameters, maps the complete `(119, 8)`
 table to `T`, and checks that the native `HybridMuonOptimizer` owns those same
-17 parameter objects. The benchmark compares all 17 `param.grad` tensors and
-requires maximum absolute error below `1e-5`. It does not step the optimizer;
-update-state equivalence still needs a separate measured check. The separate
+17 parameter objects. It passes `adam_patterns` only when the installed
+constructor exposes that option; otherwise it uses the optimizer's native
+parameter-name routing. The benchmark compares all 17 `param.grad` tensors,
+requires maximum absolute error below `1e-5`, and probes a real HybridMuon step
+before timing forward/backward/update. It reports both the R1-E Adam reference
+(7,900 atoms/s) and HybridMuon reference (12,611 atoms/s). The separate
 reference pair potential remains a CPU contract fixture, not a DPA descriptor.
-If a host's optimizer API lacks the DPA4C `adam_patterns` route, the normal
-factory fails closed. A diagnostic-only run may set `optimizer` to `null` and
-pass `--allow-missing-hybrid-muon`; it records the optimizer gate as unavailable
-and cannot pass the target gate.
+A diagnostic-only run may set `optimizer` to `null` and pass
+`--allow-missing-hybrid-muon`; it records the optimizer gate as unavailable and
+cannot pass the target gate.
 
 To run on an S5000, first pack 10×108 and 15×72 frames from DeePMD systems,
 using the model cutoff:
@@ -60,10 +68,16 @@ The JSON config contains the DeePMD ``model``, native ``loss`` arguments, and
 full periodic-table ``type_map`` when the run requires the 119-row element
 table. On DeePMD hosts without ``model_preset``, provide the expanded model
 sections from the same released preset. The result
-includes same-device native throughput, CSR throughput, the external 7,900
-atoms/s E reference, output/loss deltas, 17-gradient precision, and HybridMuon
-parameter ownership. The 5x target is a hardware gate, not assumed passed by
-the CPU fixture.
+includes same-device native throughput, CSR throughput, both R1-E reference
+rates, output/loss deltas, per-parameter 17-gradient precision, and HybridMuon
+step/parameter ownership. The 5x target is a hardware gate, not assumed passed
+by the CPU fixture. `--edge-bucket-mode exact` disables E padding for targeted
+gradient diagnosis while leaving `n_node` and the loss denominator unchanged.
+Normal padded buckets stay 1024-aligned; an unaligned explicit capacity is
+accepted only when it equals the valid edge count.
+For loss-component checks, `--loss-component energy` or `force` selects one
+native `EnergyLoss` term; use `--backward-only` to skip the optimizer-step
+probe. The default `combined` setting keeps the full training objective.
 
 ## Use and validation
 

@@ -201,6 +201,18 @@ class DPA4CAdapterTests(unittest.TestCase):
         self.assertEqual(loss.calls, [(1e-3, 2, 1.0, 1.0)])
         self.assertEqual(tuple(adapter.parameter_map["T"].grad.shape), (119, 8))
 
+    def test_training_loss_can_isolate_energy_and_force_terms(self):
+        adapter, loss = self.make_adapter()
+        batch = make_batch()
+        prediction = adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
+        adapter.training_loss(
+            prediction, batch, find_energy=False, find_force=True
+        )
+        adapter.training_loss(
+            prediction, batch, find_energy=True, find_force=False
+        )
+        self.assertEqual(loss.calls[-2:], [(1e-3, 2, 0.0, 1.0), (1e-3, 2, 1.0, 0.0)])
+
     def test_floating_inputs_and_labels_follow_model_parameter_dtype(self):
         loss = FakeLoss()
         adapter = DPA4CTrainingAdapter(
@@ -302,23 +314,28 @@ class DPA4CAdapterTests(unittest.TestCase):
         matmul_layouts = []
 
         def recording_bmm(input, mat2, *, out=None):
-            bmm_layouts.append((input.is_contiguous(), mat2.is_contiguous()))
+            bmm_layouts.append((input.shape, input.stride(), mat2.shape, mat2.stride()))
             if out is None:
                 return original_bmm(input, mat2)
             return original_bmm(input, mat2, out=out)
 
         def recording_matmul(input, other, *, out=None):
-            if input.ndim == 3 and other.ndim == 3:
-                matmul_layouts.append((input.is_contiguous(), other.is_contiguous()))
+            if input.ndim >= 2 and other.ndim >= 2:
+                matmul_layouts.append((input.shape, input.stride(), other.shape, other.stride()))
             if out is None:
                 return original_matmul(input, other)
             return original_matmul(input, other, out=out)
 
         def compile_lower(model, fparam, aparam, charge_spin, spin, **kwargs):
             observed.append(training.GLOBAL_PT_FLOAT_PRECISION)
+            singleton = torch.as_strided(
+                torch.arange(4.0), (2, 1, 2), (2, 0, 1)
+            )
+            singleton_rhs = torch.ones((2, 2, 1))
+            torch.bmm(singleton, singleton_rhs)
+            torch.matmul(singleton, singleton_rhs)
             expanded = torch.ones((1, 2, 2)).expand(3, 2, 2)
-            torch.bmm(expanded, expanded)
-            torch.matmul(expanded, expanded)
+            torch.bmm(expanded, torch.ones((3, 2, 1)))
             return lambda *args: {}, ()
 
         training._trace_and_compile_graph = compile_lower
@@ -348,9 +365,16 @@ class DPA4CAdapterTests(unittest.TestCase):
             self.assertIs(torch.matmul, recording_matmul)
         self.assertEqual(observed, [torch.float32])
         self.assertIs(training.GLOBAL_PT_FLOAT_PRECISION, torch.float64)
-        self.assertEqual(bmm_layouts, [(True, True)])
+        self.assertEqual(bmm_layouts[0][1], (2, 2, 1))
+        self.assertEqual(bmm_layouts[0][3], (2, 1, 1))
+        self.assertEqual(bmm_layouts[1][1], (4, 2, 1))
         self.assertIs(torch.bmm, original_bmm)
-        self.assertEqual(matmul_layouts, [(True, True)])
+        self.assertEqual(matmul_layouts[0][1], (2, 2, 1))
+        self.assertEqual(matmul_layouts[0][3], (2, 1, 1))
+        self.assertEqual(
+            [fix["mode"] for fix in adapter._bmm_stride_fixes],
+            ["singleton-view", "singleton-view", "clone-expanded"],
+        )
         self.assertIs(torch.matmul, original_matmul)
 
     def test_graph_lower_allows_models_without_topology_builder(self):
@@ -396,6 +420,79 @@ class DPA4CAdapterTests(unittest.TestCase):
                 model, FakeLoss(), device="cpu", learning_rate=1e-3, optimizer=optimizer
             )
 
+    def test_hybrid_muon_without_adam_patterns_uses_native_name_routing(self):
+        captured = {}
+
+        class HybridMuonNoAdamPatterns:
+            def __init__(
+                self,
+                params,
+                lr,
+                momentum,
+                weight_decay,
+                adam_betas,
+                lr_adjust,
+                lr_adjust_coeff,
+                muon_mode,
+                named_parameters=None,
+            ):
+                captured.update({
+                    "lr": lr,
+                    "momentum": momentum,
+                    "weight_decay": weight_decay,
+                    "adam_betas": adam_betas,
+                    "lr_adjust": lr_adjust,
+                    "lr_adjust_coeff": lr_adjust_coeff,
+                    "muon_mode": muon_mode,
+                    "named_parameters": tuple(named_parameters),
+                })
+                self.param_groups = [{"params": list(params)}]
+
+        deepmd = types.ModuleType("deepmd")
+        deepmd.__path__ = []
+        pt = types.ModuleType("deepmd.pt")
+        pt.__path__ = []
+        optimizer_package = types.ModuleType("deepmd.pt.optimizer")
+        optimizer_package.__path__ = []
+        optimizer_module = types.ModuleType("deepmd.pt.optimizer.hybrid_muon")
+        optimizer_module.HybridMuonOptimizer = HybridMuonNoAdamPatterns
+        modules = {
+            "deepmd": deepmd,
+            "deepmd.pt": pt,
+            "deepmd.pt.optimizer": optimizer_package,
+            "deepmd.pt.optimizer.hybrid_muon": optimizer_module,
+        }
+        model = FakeDPA4C()
+        with patch.dict("sys.modules", modules):
+            optimizer = DPA4CTrainingAdapter._make_hybrid_muon(
+                model, {"type": "HybridMuon"}, 1e-3
+            )
+        adapter = DPA4CTrainingAdapter(
+            model, FakeLoss(), device="cpu", learning_rate=1e-3, optimizer=optimizer
+        )
+        self.assertEqual(len(optimizer.param_groups[0]["params"]), 17)
+        self.assertEqual(adapter.optimizer_receipt["same_parameters"], True)
+        self.assertNotIn("adam_patterns", captured)
+        self.assertEqual(len(captured["named_parameters"]), 17)
+
+    def test_extern_bmm_stride_adapter_stays_active_until_close(self):
+        from torch._inductor.select_algorithm import extern_kernels
+
+        adapter, _ = self.make_adapter()
+        original = extern_kernels.bmm
+        singleton = torch.as_strided(torch.arange(4.0), (2, 1, 2), (2, 0, 1))
+        rhs = torch.ones((2, 2, 1))
+        out = torch.empty((2, 1, 1))
+        try:
+            adapter._install_extern_bmm_compat()
+            wrapper = extern_kernels.bmm
+            self.assertIsNot(wrapper, original)
+            result = extern_kernels.bmm(singleton, rhs, out=out)
+            self.assertTrue(torch.equal(result, torch.tensor([[[1.0]], [[5.0]]])))
+            self.assertEqual(adapter._bmm_stride_fixes[-1]["mode"], "singleton-view")
+        finally:
+            adapter.close()
+        self.assertIs(extern_kernels.bmm, original)
 
 if __name__ == "__main__":
     unittest.main()

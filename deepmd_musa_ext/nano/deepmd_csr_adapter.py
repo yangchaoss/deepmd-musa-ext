@@ -72,6 +72,11 @@ class DPA4CTrainingAdapter:
         self._graph_compiler = graph_compiler
         self._compiled_graph_lower = None
         self._compiled_task_buffer_order: tuple[str, ...] = ()
+        self._bmm_stride_fixes: list[dict[str, Any]] = []
+        self._extern_bmm_namespace = None
+        self._extern_bmm_original = None
+        self._extern_bmm_wrapper = None
+        self._extern_bmm_had_original = False
         self._validated_batches: dict[int, Any] = {}
         self._validated_flat_inputs: dict[int, tuple[Any, Any]] = {}
 
@@ -213,24 +218,8 @@ class DPA4CTrainingAdapter:
 
         import inspect
 
-        if "adam_patterns" not in inspect.signature(HybridMuonOptimizer).parameters:
-            raise RuntimeError(
-                "installed HybridMuon lacks adam_patterns required by the native DPA4C route"
-            )
-
-        descriptor = model.atomic_model.descriptor
-        route_patterns = getattr(descriptor, "adam_route_patterns", None)
-        if callable(route_patterns):
-            patterns = route_patterns()
-        elif type(descriptor).__name__ == "DescrptDPA4C":
-            # DeePMD 3.1 images predate the descriptor-owned route hook. Keep
-            # the released R1-E DPA4C HybridMuon rule for the radial basis
-            # reader so its sparse-gradient matrices stay on the AdamW path.
-            patterns = ["radial_embedding.layers.0."]
-        else:
-            raise ValueError("DPA4C descriptor does not expose HybridMuon routing")
-        return HybridMuonOptimizer(
-            model.parameters(),
+        init_parameters = inspect.signature(HybridMuonOptimizer).parameters
+        kwargs = dict(
             lr=float(learning_rate),
             momentum=float(optimizer_options.get("momentum", 0.95)),
             weight_decay=float(optimizer_options.get("weight_decay", 0.001)),
@@ -242,8 +231,20 @@ class DPA4CTrainingAdapter:
             lr_adjust_coeff=float(optimizer_options.get("lr_adjust_coeff", 0.18)),
             muon_mode=str(optimizer_options.get("muon_mode", "slice")),
             named_parameters=model.named_parameters(),
-            adam_patterns=patterns,
         )
+        # Some DeePMD releases route `adam_` parameters by name and do not
+        # accept adam_patterns. Use the descriptor hook only when the installed
+        # constructor actually exposes that option.
+        if "adam_patterns" in init_parameters:
+            descriptor = model.atomic_model.descriptor
+            route_patterns = getattr(descriptor, "adam_route_patterns", None)
+            if callable(route_patterns):
+                kwargs["adam_patterns"] = route_patterns()
+            elif type(descriptor).__name__ == "DescrptDPA4C":
+                kwargs["adam_patterns"] = ["radial_embedding.layers.0."]
+            else:
+                raise ValueError("DPA4C descriptor does not expose HybridMuon routing")
+        return HybridMuonOptimizer(model.parameters(), **kwargs)
 
     @staticmethod
     def _load_checkpoint(path: Path, *, device: Any) -> Mapping[str, Any]:
@@ -257,6 +258,93 @@ class DPA4CTrainingAdapter:
         if not isinstance(raw, dict):
             raise ValueError("checkpoint must contain a model state dict")
         return raw
+
+    def _normalize_bmm_operand(self, value: Any) -> Any:
+        """Normalize zero strides that MUSA's BMM lowering cannot consume."""
+        try:
+            sizes = tuple(value.shape)
+            strides = tuple(value.stride())
+        except (AttributeError, RuntimeError, TypeError):
+            return value
+        zero_strides = [index for index, stride in enumerate(strides) if stride == 0]
+        if not zero_strides:
+            return value
+        expanded = [index for index in zero_strides if sizes[index] != 1]
+        if expanded:
+            if len(self._bmm_stride_fixes) < 128:
+                self._bmm_stride_fixes.append(
+                    {"shape": tuple(map(str, sizes)), "stride": strides, "mode": "clone-expanded"}
+                )
+            return value.clone(memory_format=self.torch.contiguous_format)
+
+        # Match PR-2.1's no-copy compatibility view. Singleton axes have no
+        # address effect, but MUSA BMM reads their leading stride as ldb;
+        # `.contiguous()` leaves these zero strides untouched.
+        canonical = list(strides)
+        wanted = 1
+        for index in range(len(sizes) - 1, -1, -1):
+            if sizes[index] == 1 and canonical[index] == 0:
+                canonical[index] = wanted
+            wanted *= max(1, sizes[index])
+        if len(self._bmm_stride_fixes) < 128:
+            self._bmm_stride_fixes.append(
+                {"shape": tuple(map(str, sizes)), "stride": strides, "mode": "singleton-view"}
+            )
+        return self.torch.as_strided(
+            value,
+            size=sizes,
+            stride=tuple(canonical),
+            storage_offset=value.storage_offset(),
+        )
+
+    def _install_extern_bmm_compat(self) -> None:
+        """Keep BMM layout fixes active through compiled forward and backward."""
+        if self._extern_bmm_wrapper is not None:
+            return
+        try:
+            from torch._inductor.select_algorithm import extern_kernels
+        except ImportError as exc:
+            raise CSRGraphUnsupported("Inductor extern-kernel namespace is unavailable") from exc
+        try:
+            original = getattr(extern_kernels, "bmm")
+            had_original = True
+        except AttributeError:
+            original = None
+            had_original = False
+        bmm_impl = original if callable(original) else self.torch.bmm
+
+        def compatible_extern_bmm(input: Any, mat2: Any, *, out: Any = None):
+            input = self._normalize_bmm_operand(input)
+            mat2 = self._normalize_bmm_operand(mat2)
+            if out is None:
+                return bmm_impl(input, mat2)
+            return bmm_impl(input, mat2, out=out)
+
+        try:
+            extern_kernels.bmm = compatible_extern_bmm
+        except (AttributeError, TypeError) as exc:
+            raise CSRGraphUnsupported("cannot install MUSA Inductor BMM stride adapter") from exc
+        self._extern_bmm_namespace = extern_kernels
+        self._extern_bmm_original = original
+        self._extern_bmm_wrapper = compatible_extern_bmm
+        self._extern_bmm_had_original = had_original
+
+    def close(self) -> None:
+        """Restore process-global Inductor hooks after the adapter's last backward."""
+        namespace = self._extern_bmm_namespace
+        wrapper = self._extern_bmm_wrapper
+        if namespace is not None and wrapper is not None:
+            try:
+                if getattr(namespace, "bmm", None) is wrapper:
+                    if self._extern_bmm_had_original:
+                        namespace.bmm = self._extern_bmm_original
+                    else:
+                        delattr(namespace, "bmm")
+            finally:
+                self._extern_bmm_namespace = None
+                self._extern_bmm_original = None
+                self._extern_bmm_wrapper = None
+                self._extern_bmm_had_original = False
 
     def parameters(self):
         return iter(self._trainable)
@@ -385,6 +473,7 @@ class DPA4CTrainingAdapter:
             raise ValueError("FrameStore source row pointers do not match its order")
         if box is None and edges and bool(torch.any(shift[:edges] != 0)):
             raise ValueError("periodic CSR shifts require a cell")
+
     def _compiled_lower(self, inputs: Mapping[str, Any]):
         if self._compiled_graph_lower is not None:
             return self._compiled_graph_lower
@@ -410,24 +499,22 @@ class DPA4CTrainingAdapter:
         original_matmul = self.torch.matmul
 
         def bmm_with_supported_strides(input: Any, mat2: Any, *, out: Any = None):
-            input = input.contiguous()
-            mat2 = mat2.contiguous()
+            input = self._normalize_bmm_operand(input)
+            mat2 = self._normalize_bmm_operand(mat2)
             if out is None:
                 return original_bmm(input, mat2)
             return original_bmm(input, mat2, out=out)
 
         def matmul_with_supported_strides(input: Any, other: Any, *, out: Any = None):
-            if getattr(input, "ndim", None) == 3 and getattr(other, "ndim", None) == 3:
-                input = input.contiguous()
-                other = other.contiguous()
+            if getattr(input, "ndim", 0) >= 2 and getattr(other, "ndim", 0) >= 2:
+                input = self._normalize_bmm_operand(input)
+                other = self._normalize_bmm_operand(other)
             if out is None:
                 return original_matmul(input, other)
             return original_matmul(input, other, out=out)
 
-        # The MUSA backend can receive zero leading/inner strides from expanded
-        # model tensors and rejects them as ldb=0. The traced graph records these
-        # materializations for both torch.bmm and batched torch.matmul; restore
-        # the process-global functions immediately afterwards.
+        # The trace bakes the metadata view/materialization into compiled BMM
+        # operands; restore the process-global functions immediately afterwards.
         self.torch.bmm = bmm_with_supported_strides
         self.torch.matmul = matmul_with_supported_strides
         try:
@@ -449,6 +536,8 @@ class DPA4CTrainingAdapter:
             raise CSRGraphUnsupported("graph compile helper returned a non-callable lower")
         self._compiled_task_buffer_order = tuple(task_buffer_order)
         self._compiled_graph_lower = compiled
+        if self.compile_graph and self.device.type == "musa":
+            self._install_extern_bmm_compat()
         return compiled
 
     def _compiled_task_buffers(self) -> tuple[Any, ...]:
@@ -655,7 +744,14 @@ class DPA4CTrainingAdapter:
         prediction["n_node"] = n_node
         return prediction
 
-    def training_loss(self, prediction: Mapping[str, Any], batch: Any):
+    def training_loss(
+        self,
+        prediction: Mapping[str, Any],
+        batch: Any,
+        *,
+        find_energy: bool = True,
+        find_force: bool = True,
+    ):
         fields = batch.fields
         loss_prediction = dict(prediction)
         for key in ("energy", "force"):
@@ -668,10 +764,12 @@ class DPA4CTrainingAdapter:
             )
             for key in ("energy", "force")
         }
-        for key in ("energy", "force"):
-            labels[f"find_{key}"] = self.torch.ones(
-                (), device=self.device, dtype=labels[key].dtype
-            )
+        labels["find_energy"] = self.torch.full(
+            (), float(find_energy), device=self.device, dtype=labels["energy"].dtype
+        )
+        labels["find_force"] = self.torch.full(
+            (), float(find_force), device=self.device, dtype=labels["force"].dtype
+        )
         natoms = int(fields["atype"].shape[-1])
         result = self.loss(self.learning_rate, natoms, loss_prediction, labels)
         loss = result[0] if isinstance(result, (tuple, list)) else result

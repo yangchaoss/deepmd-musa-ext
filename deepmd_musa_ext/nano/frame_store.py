@@ -317,8 +317,10 @@ class FrameStore:
         capacity = self._bucket(edge_count) if edge_bucket is None else int(edge_bucket)
         if capacity < edge_count or capacity < 0:
             raise ValueError("edge bucket cannot be smaller than the valid edge count")
-        if capacity and capacity % 1024:
-            raise ValueError("edge bucket must be zero or a multiple of 1024")
+        if capacity and capacity % 1024 and capacity != edge_count:
+            raise ValueError(
+                "padded edge bucket must be a multiple of 1024; exact edge capacity is allowed"
+            )
         pad = capacity - edge_count
         if pad:
             src = self._concat(src, zeros_src(pad))
