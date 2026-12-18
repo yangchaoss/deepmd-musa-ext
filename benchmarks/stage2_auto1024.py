@@ -32,14 +32,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deepmd_musa_ext.nano.frame_store import CSRFrame, FrameStore
 
 
-def _factory(spec: str):
+def _factory(spec: str, *, device: Any, config_path: Path | None):
     module_name, separator, name = spec.partition(":")
     if not separator or not module_name or not name:
         raise ValueError("adapter must be written as importable.module:factory")
     factory = getattr(importlib.import_module(module_name), name)
     if not callable(factory):
         raise TypeError("adapter factory is not callable")
-    return factory
+    kwargs = {"device": device}
+    if config_path is not None:
+        kwargs["config_path"] = str(config_path)
+    return factory(**kwargs)
 
 
 def _load_store(path: Path, expected_atoms: int, device: Any):
@@ -111,6 +114,39 @@ def _measure(torch: Any, adapter: Any, mode: str, batch: Any, warmup: int, steps
     return statistics.median(samples)
 
 
+def _gradients(adapter: Any, *, expected_count: int = 17) -> dict[str, Any]:
+    import torch
+
+    gradients = {}
+    for name, parameter in adapter.parameter_map.items():
+        gradient = parameter.grad
+        if gradient is None:
+            raise RuntimeError(f"{name} did not receive param.grad")
+        if not bool(torch.isfinite(gradient).all()):
+            raise FloatingPointError(f"{name} produced a nonfinite param.grad")
+        gradients[name] = gradient.detach().float().cpu().clone()
+    if len(gradients) != expected_count:
+        raise RuntimeError(f"expected {expected_count} parameter gradients, got {len(gradients)}")
+    return gradients
+
+
+def _compare_gradients(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    if set(left) != set(right):
+        raise ValueError("native and CSR parameter gradient names differ")
+    deltas = []
+    for name in left:
+        if left[name].shape != right[name].shape:
+            raise ValueError(f"native and CSR gradient shape differs for {name}")
+        deltas.append((right[name] - left[name]).reshape(-1))
+    joined = __import__("torch").cat(deltas)
+    return {
+        "parameter_tensors": len(left),
+        "max_abs_difference": float(joined.abs().max().item()),
+        "rms_difference": float(joined.square().mean().sqrt().item()),
+        "elements": int(joined.numel()),
+    }
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     import torch
 
@@ -118,8 +154,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if device.type != "musa" or not hasattr(torch, "musa") or not torch.musa.is_available():
         raise RuntimeError("this benchmark must run on a MUSA S5000 device")
     torch.musa.set_device(device)
-    factory = _factory(args.adapter)
-    adapter = factory(device=device)
+    adapter = _factory(args.adapter, device=device, config_path=args.adapter_config)
     required_methods = (
         "forward_csr_batch", "forward_native_batch", "training_loss",
         "zero_grad", "parameters",
@@ -127,11 +162,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if any(not callable(getattr(adapter, name, None)) for name in required_methods):
         raise TypeError("adapter does not implement the complete Stage 2 benchmark contract")
     param_map = getattr(adapter, "parameter_map", None)
-    if not isinstance(param_map, dict) or "T" not in param_map:
-        raise TypeError("adapter.parameter_map must expose the full 119-row T parameter")
+    if not isinstance(param_map, dict) or "T" not in param_map or len(param_map) != 17:
+        raise TypeError("adapter.parameter_map must expose all 17 native trainable parameters, including T")
     table = param_map["T"]
     if table.ndim != 2 or int(table.shape[0]) != 119:
         raise ValueError("parameter_map['T'] must retain all 119 rows")
+    optimizer_receipt = getattr(adapter, "optimizer_receipt", None)
+    optimizer_compatible = isinstance(optimizer_receipt, dict) and (
+        optimizer_receipt.get("name") == "HybridMuonOptimizer"
+        and optimizer_receipt.get("parameter_tensors") == 17
+        and optimizer_receipt.get("same_parameters") is True
+    )
+    if not optimizer_compatible and not args.allow_missing_hybrid_muon:
+        raise TypeError("adapter must verify native HybridMuon owns the exact 17 model parameters")
 
     cases = ((108, args.input_108), (72, args.input_72))
     results = []
@@ -158,12 +201,25 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             for key in ("energy", "force")
         }
 
+        adapter.zero_grad(set_to_none=True)
+        native_prediction = _forward(adapter, "native", batch)
+        native_loss = adapter.training_loss(native_prediction, batch)
+        native_loss.backward()
+        torch.musa.synchronize()
+        native_gradients = _gradients(adapter)
+
+        adapter.zero_grad(set_to_none=True)
+        csr_prediction = _forward(adapter, "csr", batch)
+        csr_loss = adapter.training_loss(csr_prediction, batch)
+        csr_loss.backward()
+        torch.musa.synchronize()
+        csr_gradients = _gradients(adapter)
+        gradient_diff = _compare_gradients(native_gradients, csr_gradients)
+        if tuple(table.grad.shape) != tuple(table.shape):
+            raise RuntimeError("CSR path did not produce the full 119-row T param.grad")
+
         native_seconds = _measure(torch, adapter, "native", batch, args.warmup, args.steps)
         csr_seconds = _measure(torch, adapter, "csr", batch, args.warmup, args.steps)
-        if table.grad is None or tuple(table.grad.shape) != tuple(table.shape):
-            raise RuntimeError("CSR path did not produce a full 119-row param.grad")
-        if not bool(torch.isfinite(table.grad).all()):
-            raise FloatingPointError("CSR path produced a nonfinite T gradient")
         atoms = batch.atom_count
         csr_rate = atoms / csr_seconds
         native_rate = atoms / native_seconds
@@ -179,6 +235,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "external_e_baseline_atoms_per_s": args.baseline_atoms_per_second,
             "speedup_vs_external_e_baseline": csr_rate / args.baseline_atoms_per_second,
             "max_abs_output_difference": output_diff,
+            "native_loss": float(native_loss.detach().item()),
+            "csr_loss": float(csr_loss.detach().item()),
+            "loss_abs_difference": abs(float(csr_loss.detach().item()) - float(native_loss.detach().item())),
+            "gradient_comparison": gradient_diff,
+            "gradient_atol": args.gradient_atol,
+            "gradient_gate": "PASS" if gradient_diff["max_abs_difference"] < args.gradient_atol else "FAIL",
             "optimizer_step_included": False,
         })
 
@@ -186,8 +248,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("supply --input-108, --input-72, or both")
     passed = all(
         row["speedup_vs_external_e_baseline"] >= args.target_speedup
+        and row["gradient_gate"] == "PASS"
         for row in results
-    )
+    ) and optimizer_compatible
     return {
         "device": str(device),
         "torch_version": torch.__version__,
@@ -195,6 +258,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "baseline_method": "external E-card native auto:1024 reference",
         "baseline_atoms_per_second": args.baseline_atoms_per_second,
         "target_speedup": args.target_speedup,
+        "gradient_atol": args.gradient_atol,
+        "hybrid_muon_compatibility": {
+            **(optimizer_receipt or {}),
+            "status": "PASS" if optimizer_compatible else "UNAVAILABLE",
+            "reason": None if optimizer_compatible else "native HybridMuon route API was not verified",
+            "optimizer_step_executed": False,
+            "gradient_handoff": "native full-shape param.grad",
+        },
         "warmup_steps": args.warmup,
         "measured_steps": args.steps,
         "scope": "same-process model forward + training loss + backward; no optimizer step",
@@ -206,17 +277,24 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", required=True, help="importable.module:factory")
+    parser.add_argument("--adapter-config", type=Path, help="DeePMD model/loss JSON consumed by the adapter factory")
     parser.add_argument("--input-108", type=Path, help="A01 108-atom frame/CSR NPZ")
     parser.add_argument("--input-72", type=Path, help="A01 72-atom frame/CSR NPZ")
     parser.add_argument("--device", default="musa:0")
     parser.add_argument("--baseline-atoms-per-second", type=float, default=7900.0)
     parser.add_argument("--target-speedup", type=float, default=5.0)
+    parser.add_argument("--gradient-atol", type=float, default=1.0e-5)
+    parser.add_argument(
+        "--allow-missing-hybrid-muon",
+        action="store_true",
+        help="run diagnostic throughput/gradient comparison while marking the optimizer gate failed",
+    )
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--output", type=Path, default=Path("stage2-auto1024-result.json"))
     args = parser.parse_args(argv)
-    if args.steps < 1 or args.warmup < 0 or args.baseline_atoms_per_second <= 0 or args.target_speedup <= 0:
-        parser.error("steps, baseline and target must be positive; warmup cannot be negative")
+    if args.steps < 1 or args.warmup < 0 or args.baseline_atoms_per_second <= 0 or args.target_speedup <= 0 or args.gradient_atol <= 0:
+        parser.error("steps, baseline, target and gradient tolerance must be positive; warmup cannot be negative")
     try:
         result = run(args)
     except Exception as exc:

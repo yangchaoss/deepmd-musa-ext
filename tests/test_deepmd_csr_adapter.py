@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""CPU contract checks for the production DeePMD graph/loss adapter."""
+
+import dataclasses
+import unittest
+
+import numpy as np
+import torch
+
+from deepmd_musa_ext.nano.csr_core import CSRGraphUnsupported
+from deepmd_musa_ext.nano.deepmd_csr_adapter import DPA4CTrainingAdapter
+from deepmd_musa_ext.nano.frame_store import FrameStore, csr_from_rows
+
+
+class FakeLoss:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, learning_rate, natoms, prediction, labels):
+        self.calls.append(
+            (learning_rate, natoms, float(labels["find_energy"]), float(labels["find_force"]))
+        )
+        energy_error = prediction["energy"].reshape(-1) - labels["energy"].reshape(-1)
+        force_error = prediction["force"].reshape(-1) - labels["force"].reshape(-1)
+        return energy_error.square().mean() / natoms + force_error.square().mean(), {}
+
+
+class FakeAtomicModel:
+    def build_topologies(self, coord, n_node, box, *, atype, pair_excl):
+        return {"n_node": n_node.clone(), "pair_excl": pair_excl}
+
+
+class FakeAtomicModelWithoutTopologies:
+    pair_excl = None
+
+
+class FakeDPA4C(torch.nn.Module):
+    def __init__(self, graph_api=True):
+        super().__init__()
+        self.T = torch.nn.Parameter(torch.ones((119, 8), dtype=torch.float64))
+        self.other = torch.nn.ParameterList(
+            [torch.nn.Parameter(torch.tensor(float(i + 1), dtype=torch.float64)) for i in range(16)]
+        )
+        self.atomic_model = FakeAtomicModel()
+        self.graph_api = graph_api
+        if not graph_api:
+            self.forward_common_lower_graph = None
+        self.last_graph = None
+
+    def forward_ragged(self, *, coord, atype, n_node, box, fparam, aparam, spin, charge_spin):
+        per_frame = []
+        start = 0
+        for count in n_node.tolist():
+            per_frame.append(coord[start : start + count].sum() * self.other[0] + self.T[23, 0])
+            start += count
+        return {
+            "energy": torch.stack(per_frame).reshape(-1, 1),
+            "force": coord * self.other[1],
+            "n_node": n_node,
+        }
+
+    def forward_common_lower_graph(self, atype, n_node, n_local, edge_index, edge_vec, edge_mask,
+                                   destination_order=None, destination_row_ptr=None,
+                                   source_order=None, source_row_ptr=None,
+                                   destination_sorted=False, do_atomic_virial=False,
+                                   fparam=None, aparam=None, charge_spin=None, spin=None,
+                                   comm_dict=None, topologies=None):
+        if not self.graph_api:
+            raise AttributeError("graph API disabled")
+        self.last_graph = {
+            "atype": atype.detach().clone(),
+            "n_node": n_node.detach().clone(),
+            "n_local": n_local.detach().clone(),
+            "edge_index": edge_index.detach().clone(),
+            "edge_vec": edge_vec.detach().clone(),
+            "edge_mask": edge_mask.detach().clone(),
+            "topologies": topologies,
+        }
+        energy = edge_vec.square().sum() * self.T[23, 0] + self.other[0]
+        return {"energy": energy.reshape(1, 1), "force": edge_vec.sum().expand(atype.numel(), 3) * self.other[1]}
+
+    def _translate_eager_call(self, result, atype, *, do_atomic_virial):
+        return result
+
+
+class FakeDPA4CFloat32(FakeDPA4C):
+    def __init__(self, graph_api=True):
+        super().__init__(graph_api=graph_api)
+        self.T = torch.nn.Parameter(self.T.detach().float())
+        self.other = torch.nn.ParameterList(
+            [torch.nn.Parameter(value.detach().float()) for value in self.other]
+        )
+
+
+class FakeDPA4COldGraphAPI(FakeDPA4C):
+    def forward_common_lower_graph(self, atype, n_node, n_local, edge_index, edge_vec,
+                                   edge_mask, destination_order=None,
+                                   destination_row_ptr=None, source_order=None,
+                                   source_row_ptr=None, destination_sorted=False,
+                                   do_atomic_virial=False, fparam=None, aparam=None,
+                                   charge_spin=None, spin=None, comm_dict=None):
+        return super().forward_common_lower_graph(
+            atype, n_node, n_local, edge_index, edge_vec, edge_mask,
+            destination_order, destination_row_ptr, source_order, source_row_ptr,
+            destination_sorted, do_atomic_virial, fparam, aparam, charge_spin,
+            spin, comm_dict, topologies=None,
+        )
+
+
+class FakeDPA4CLegacyEnergyOutput(FakeDPA4COldGraphAPI):
+    def __init__(self):
+        super().__init__()
+        self._translate_eager_call = None
+
+    def forward_common_lower_graph(self, atype, n_node, n_local, edge_index, edge_vec,
+                                   edge_mask, destination_order=None,
+                                   destination_row_ptr=None, source_order=None,
+                                   source_row_ptr=None, destination_sorted=False,
+                                   do_atomic_virial=False, fparam=None, aparam=None,
+                                   charge_spin=None, spin=None, comm_dict=None):
+        public = super().forward_common_lower_graph(
+            atype, n_node, n_local, edge_index, edge_vec, edge_mask,
+            destination_order, destination_row_ptr, source_order, source_row_ptr,
+            destination_sorted, do_atomic_virial, fparam, aparam, charge_spin,
+            spin, comm_dict,
+        )
+        atom_energy = public["energy"].expand(atype.numel(), 1)
+        frame_energy = []
+        start = 0
+        for count in n_node.tolist():
+            frame_energy.append(atom_energy[start : start + count].sum())
+            start += count
+        return {
+            "energy": atom_energy,
+            "energy_redu": torch.stack(frame_energy).reshape(-1, 1),
+            "energy_derv_r": public["force"].reshape(-1, 1, 3),
+            "energy_derv_c_redu": torch.zeros((len(n_node), 1, 9), dtype=atom_energy.dtype),
+            "mask": torch.ones(atype.numel(), dtype=torch.int32),
+        }
+
+
+def make_batch(edge_bucket=None):
+    fields = {
+        "atype": np.zeros((2, 2), dtype=np.int32),
+        "coord": np.asarray(
+            [[[0.1, 0.0, 0.0], [9.9, 0.0, 0.0]], [[0.2, 0.0, 0.0], [9.8, 0.0, 0.0]]],
+            dtype=np.float64,
+        ),
+        "cell": np.tile(np.eye(3, dtype=np.float64) * 10.0, (2, 1, 1)),
+        "energy": np.zeros((2, 1), dtype=np.float64),
+        "force": np.zeros((2, 2, 3), dtype=np.float64),
+    }
+    csr = csr_from_rows([[1], [0]], [[(-1, 0, 0)], [(1, 0, 0)]])
+    return FrameStore(fields, [csr, csr]).assemble([0, 1], edge_bucket=edge_bucket)
+
+
+class DPA4CAdapterTests(unittest.TestCase):
+    def make_adapter(self, *, graph_api=True):
+        loss = FakeLoss()
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4C(graph_api), loss, device="cpu", learning_rate=1e-3
+        )
+        return adapter, loss
+
+    def test_real_graph_contract_uses_neighbor_center_edges_and_edge_mask(self):
+        adapter, _ = self.make_adapter()
+        batch = make_batch(edge_bucket=1024)
+        prediction = adapter.forward_csr_batch(batch)
+        graph = adapter.model.last_graph
+        self.assertEqual(graph["n_node"].tolist(), [2, 2])
+        self.assertEqual(graph["n_local"].tolist(), [2, 2])
+        self.assertEqual(graph["atype"].numel(), 4)
+        self.assertEqual(graph["edge_index"].shape, (2, 1024))
+        self.assertEqual(int(graph["edge_mask"].sum()), batch.edge_count)
+        self.assertTrue(torch.all(graph["edge_vec"][~graph["edge_mask"]] == 0))
+        self.assertEqual(graph["edge_index"][:, 0].tolist(), [1, 0])
+        torch.testing.assert_close(graph["edge_vec"][0], torch.tensor([-0.2, 0.0, 0.0], dtype=torch.float64))
+        self.assertEqual(tuple(prediction["n_node"].tolist()), (2, 2))
+        self.assertEqual(adapter.parameter_map["T"].shape, (119, 8))
+        self.assertEqual(len(adapter.parameter_map), 17)
+
+    def test_native_energy_force_loss_keeps_per_frame_node_count(self):
+        adapter, loss = self.make_adapter()
+        batch = make_batch()
+        prediction = adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
+        value = adapter.training_loss(prediction, batch)
+        value.backward()
+        self.assertTrue(torch.isfinite(value))
+        self.assertEqual(loss.calls, [(1e-3, 2, 1.0, 1.0)])
+        self.assertEqual(tuple(adapter.parameter_map["T"].grad.shape), (119, 8))
+
+    def test_floating_inputs_and_labels_follow_model_parameter_dtype(self):
+        loss = FakeLoss()
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4CFloat32(), loss, device="cpu", learning_rate=1e-3
+        )
+        batch = make_batch()
+        inputs = adapter._flat_inputs(batch.fields, batch.n_node)
+        self.assertEqual(inputs["coord"].dtype, torch.float32)
+        self.assertEqual(inputs["box"].dtype, torch.float32)
+        prediction = adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
+        objective = adapter.training_loss(prediction, batch)
+        self.assertEqual(objective.dtype, torch.float32)
+        self.assertEqual(loss.calls[-1][2:], (1.0, 1.0))
+
+    def test_legacy_double_outputs_are_cast_before_model_precision_loss(self):
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4CFloat32(), FakeLoss(), device="cpu", learning_rate=1e-3
+        )
+        batch = make_batch()
+        prediction = {
+            "energy": torch.ones((2, 1), dtype=torch.float64, requires_grad=True),
+            "force": torch.ones((4, 3), dtype=torch.float64, requires_grad=True),
+        }
+        objective = adapter.training_loss(prediction, batch)
+        self.assertEqual(objective.dtype, torch.float32)
+        objective.backward()
+        self.assertIsNotNone(prediction["energy"].grad)
+        self.assertIsNotNone(prediction["force"].grad)
+
+    def test_missing_graph_api_fails_closed_without_native_fallback(self):
+        adapter, _ = self.make_adapter(graph_api=False)
+        with self.assertRaisesRegex(CSRGraphUnsupported, "no graph-lower API"):
+            adapter.forward_csr_batch(make_batch())
+
+    def test_malformed_edge_bucket_fails_before_model_execution(self):
+        adapter, _ = self.make_adapter()
+        batch = make_batch()
+        malformed = dataclasses.replace(batch, shift=batch.shift[:-1])
+        with self.assertRaisesRegex(ValueError, "edge bucket arrays"):
+            adapter.forward_csr_batch(malformed)
+        self.assertIsNone(adapter.model.last_graph)
+
+    def test_graph_lower_allows_models_without_topology_builder(self):
+        adapter, _ = self.make_adapter()
+        adapter.model.atomic_model = FakeAtomicModelWithoutTopologies()
+        adapter.forward_csr_batch(make_batch())
+        self.assertIsNone(adapter.model.last_graph["topologies"])
+
+    def test_older_graph_lower_signature_omits_unavailable_optional_topologies(self):
+        loss = FakeLoss()
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4COldGraphAPI(), loss, device="cpu", learning_rate=1e-3
+        )
+        adapter.model.atomic_model = FakeAtomicModelWithoutTopologies()
+        adapter.forward_csr_batch(make_batch())
+        self.assertIsNone(adapter.model.last_graph["topologies"])
+
+    def test_legacy_graph_output_keys_map_to_native_energy_force_loss(self):
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4CLegacyEnergyOutput(), FakeLoss(), device="cpu", learning_rate=1e-3
+        )
+        adapter.model.atomic_model = FakeAtomicModelWithoutTopologies()
+        batch = make_batch()
+        prediction = adapter.forward_csr_batch(batch)
+        self.assertEqual(tuple(prediction["energy"].shape), (2, 1))
+        self.assertEqual(tuple(prediction["force"].shape), (4, 3))
+        self.assertEqual(tuple(prediction["atom_energy"].shape), (4, 1))
+
+    def test_absent_optimizer_is_reported_without_relabeling_parameters(self):
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4C(), FakeLoss(), device="cpu", learning_rate=1e-3
+        )
+        self.assertEqual(
+            adapter.optimizer_receipt,
+            {"name": None, "parameter_tensors": 0, "same_parameters": False},
+        )
+
+    def test_optimizer_must_own_all_native_parameters(self):
+        model = FakeDPA4C()
+        optimizer = torch.optim.SGD(list(model.parameters())[:-1], lr=1e-3)
+        with self.assertRaisesRegex(ValueError, "exact 17 DeePMD model parameters"):
+            DPA4CTrainingAdapter(
+                model, FakeLoss(), device="cpu", learning_rate=1e-3, optimizer=optimizer
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

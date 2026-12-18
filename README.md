@@ -24,25 +24,42 @@ only E-axis arrays to a multiple of 1,024. The valid mask excludes padding;
 `n_node` remains one real node count per frame. `auto1024_batch_size(108)` gives
 10 frames and `auto1024_batch_size(72)` gives 15 frames, both 1,080 atoms.
 
-`deepmd_musa_ext.nano.csr_core` defines the required model entry point
-`forward_csr_batch(batch)`. Its reference pair potential consumes the
-concatenated CSR directly, computes energy and analytic force in one tensor
-graph, and supports differentiating force loss through that force expression.
-Unsupported models can use `execute_frame_batch(..., native_fallback=...)`;
-only an explicit `CSRGraphUnsupported` selects fallback, while other errors
-propagate. `assign_param_gradients` preserves full parameter shapes, including
-all 119 rows of `T`, and stages standard `param.grad` tensors for the native
-optimizer without changing optimizer ownership.
+`deepmd_musa_ext.nano.deepmd_csr_adapter.DPA4CTrainingAdapter` connects the
+FrameStore batch to the actual pt_expt model's `forward_common_lower_graph`
+and its native `EnergyLoss`. The comparison path uses the same model's
+`forward_ragged`; CSR edge order is `[neighbor, center]`, only E-axis padding
+is masked, and per-frame `n_node` values are unchanged. An image without the
+graph-lower API fails closed with `CSRGraphUnsupported`.
 
-The reference potential and CPU tests verify CSR math, edge masking,
-double-backward behavior and the 119-row gradient handoff. They are not a DPA
-descriptor or a compiled MUSA kernel. The existing Nano trainer still requires
-an external DPA model adapter to route its descriptor and native loss through
-`forward_csr_batch`; production integration and HybridMuon update equivalence
-remain unverified. `benchmarks/stage2_auto1024.py` compares that adapter's CSR
-and native forward/backward paths on the same S5000 process, checks outputs and
-full `T.param.grad`, and reports the separate external 7,900 atoms/s E baseline.
-Its 5x gate is not considered passed until that hardware run completes.
+The adapter requires all 17 trainable parameters, maps the complete `(119, 8)`
+table to `T`, and checks that the native `HybridMuonOptimizer` owns those same
+17 parameter objects. The benchmark compares all 17 `param.grad` tensors and
+requires maximum absolute error below `1e-5`. It does not step the optimizer;
+update-state equivalence still needs a separate measured check. The separate
+reference pair potential remains a CPU contract fixture, not a DPA descriptor.
+If a host's optimizer API lacks the DPA4C `adam_patterns` route, the normal
+factory fails closed. A diagnostic-only run may set `optimizer` to `null` and
+pass `--allow-missing-hybrid-muon`; it records the optimizer gate as unavailable
+and cannot pass the target gate.
+
+To run on an S5000, first pack 10×108 and 15×72 frames from DeePMD systems,
+using the model cutoff:
+
+```sh
+python benchmarks/export_stage2_inputs.py --system "$A01_SYSTEM_108" --natoms 108 --frames 10 --cutoff "$DPA4C_RCUT" --output stage2-108.npz
+python benchmarks/export_stage2_inputs.py --system "$A01_SYSTEM_72" --natoms 72 --frames 15 --cutoff "$DPA4C_RCUT" --output stage2-72.npz
+python benchmarks/stage2_auto1024.py --adapter deepmd_musa_ext.nano.deepmd_csr_adapter:dpa4c_adapter_factory --adapter-config "$A01_ADAPTER_CONFIG" --input-108 stage2-108.npz --input-72 stage2-72.npz --output stage2-auto1024.json
+```
+
+The JSON config contains the DeePMD ``model``, native ``loss`` arguments, and
+``optimizer`` config; it may carry a model checkpoint separately. Keep the
+full periodic-table ``type_map`` when the run requires the 119-row element
+table. On DeePMD hosts without ``model_preset``, provide the expanded model
+sections from the same released preset. The result
+includes same-device native throughput, CSR throughput, the external 7,900
+atoms/s E reference, output/loss deltas, 17-gradient precision, and HybridMuon
+parameter ownership. The 5x target is a hardware gate, not assumed passed by
+the CPU fixture.
 
 ## Use and validation
 

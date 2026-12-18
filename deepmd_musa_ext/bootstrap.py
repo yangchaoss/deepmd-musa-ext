@@ -16,6 +16,12 @@ def _engine():
 
 def _register() -> None:
     try:
+        import deepmd  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "deepmd":
+            raise
+        return
+    try:
         from deepmd.pt_expt.accelerator import register_provider
     except ModuleNotFoundError as exc:
         if exc.name != "deepmd.pt_expt.accelerator":
