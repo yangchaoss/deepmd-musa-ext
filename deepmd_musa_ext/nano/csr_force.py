@@ -60,7 +60,11 @@ def _reduce_payload(
 
 
 def make_csr_edge_energy_deriv(
-    original: Callable[..., Any], reducer: Callable[..., Any]
+    original: Callable[..., Any],
+    reducer: Callable[..., Any],
+    *,
+    probe_only: bool = False,
+    contract_receipt: list[dict[str, Any]] | None = None,
 ) -> Callable[..., Any]:
     """Use prebuilt source/destination CSR for the create_graph force adjoint.
 
@@ -114,14 +118,30 @@ def make_csr_edge_energy_deriv(
             raise CSRGraphUnsupported(
                 "CSR force reduction was requested but source/destination CSR metadata is incomplete"
             )
+        csr_rows = int(destination_row_ptr.shape[0]) - 1
+        source_rows = int(source_row_ptr.shape[0]) - 1
+        contract = {
+            "edge_count": str(edge_vec.shape[0]),
+            "edge_vec_dtype": str(edge_vec.dtype),
+            "destination_csr_rows": csr_rows,
+            "source_csr_rows": source_rows,
+            "node_capacity": None if node_capacity is None else int(node_capacity),
+            "probe_only": probe_only,
+        }
+        if contract_receipt is not None and len(contract_receipt) < 64:
+            if not contract_receipt or contract_receipt[-1] != contract:
+                contract_receipt.append(contract)
         if edge_vec.ndim != 2 or edge_vec.shape[-1] != 3 or edge_index.shape != (2, edge_vec.shape[0]):
             raise CSRGraphUnsupported("CSR force reduction received an invalid edge layout")
         if node_capacity is None:
             raise CSRGraphUnsupported(
                 "CSR force reduction requires the static node_capacity supplied by the graph lower"
             )
-        csr_rows = int(destination_row_ptr.shape[0]) - 1
-        if csr_rows != int(node_capacity):
+        if probe_only or csr_rows != int(node_capacity) or source_rows != int(node_capacity):
+            contract["eligible"] = False
+            contract["fallback"] = (
+                "probe-only" if probe_only else "CSR row capacity mismatch"
+            )
             # Some compiled DeePMD subgraphs operate on a local node slice,
             # while FrameStore metadata describes the full fused batch. In
             # that case the CSR view is not applicable; preserve DeePMD's
@@ -141,6 +161,7 @@ def make_csr_edge_energy_deriv(
                 create_graph=create_graph,
                 force_precision=force_precision,
             )
+        contract["eligible"] = True
 
         import torch
 

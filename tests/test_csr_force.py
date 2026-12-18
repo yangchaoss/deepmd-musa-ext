@@ -188,6 +188,41 @@ class CSRForceTests(unittest.TestCase):
         self.assertEqual(result, sentinel)
         self.assertEqual(len(calls), 1)
 
+    def test_probe_only_records_actual_bucket_contract_and_falls_back(self):
+        calls = []
+        receipt = []
+        sentinel = ("native-force", None, "native-virial")
+
+        def native(*args, **kwargs):
+            calls.append((args, kwargs))
+            return sentinel
+
+        derivative = make_csr_edge_energy_deriv(
+            native, reference_csr_reduce, probe_only=True, contract_receipt=receipt
+        )
+        edge_vec = torch.randn(2, 3, dtype=torch.float64, requires_grad=True)
+        with csr_force_graph_scope():
+            result = derivative(
+                edge_vec.square().sum(),
+                edge_vec,
+                torch.tensor([[0, 1], [1, 0]]),
+                torch.ones(2, dtype=torch.bool),
+                torch.tensor([2]),
+                torch.tensor([0, 1]),
+                torch.tensor([0, 1, 2]),
+                torch.tensor([0, 1]),
+                torch.tensor([0, 1, 2]),
+                node_capacity=2,
+                create_graph=True,
+            )
+        self.assertEqual(result, sentinel)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(receipt[0]["destination_csr_rows"], 2)
+        self.assertEqual(receipt[0]["source_csr_rows"], 2)
+        self.assertEqual(receipt[0]["node_capacity"], 2)
+        self.assertFalse(receipt[0]["eligible"])
+        self.assertEqual(receipt[0]["fallback"], "probe-only")
+
     def test_reducer_loader_rejects_non_importable_spec(self):
         with self.assertRaisesRegex(ValueError, "module:function"):
             import_reducer("musa_ops")

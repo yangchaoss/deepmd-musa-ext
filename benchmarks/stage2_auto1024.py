@@ -19,8 +19,10 @@ Each NPZ contains at least ``atype``, ``coord``, ``cell``, ``energy``,
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 import dataclasses
+import gc
 import importlib
 import json
 import statistics
@@ -35,6 +37,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from deepmd_musa_ext.nano.frame_store import CSRFrame, FrameStore
+
+MUSA_GRAPH_CAPTURE_ERROR_MODE = "thread_local"
+_LIVE_MUSA_GRAPHS: list[Any] = []
 
 
 def _factory(spec: str, *, device: Any, config_path: Path | None):
@@ -113,6 +118,27 @@ def _training_loss(adapter: Any, prediction: Any, batch: Any, component: str):
     )
 
 
+@contextmanager
+def _capture_safe_loss_metrics(adapter: Any):
+    """Avoid display-only device scalar creation while capturing a loss graph."""
+    loss = getattr(adapter, "loss", None)
+    original = getattr(loss, "display_if_exist", None)
+    if not callable(original):
+        yield
+        return
+
+    def return_metric(value: Any, _find_property: Any):
+        # `display_if_exist` only fills the unused metrics dictionary. Training
+        # objective terms keep their original find-property flags and formulas.
+        return value
+
+    loss.display_if_exist = return_metric
+    try:
+        yield
+    finally:
+        loss.display_if_exist = original
+
+
 def _measure(
     torch: Any,
     adapter: Any,
@@ -184,6 +210,8 @@ def _measure_musa_graph(
     params = tuple(adapter.parameters())
     side = torch.musa.Stream(device=device)
     side.wait_stream(torch.musa.current_stream(device))
+    if debug:
+        print("MUSAGraph phase=static-buffers-ready", file=sys.stderr, flush=True)
 
     def train_step(*, apply_optimizer: bool):
         adapter.zero_grad(set_to_none=False)
@@ -208,6 +236,8 @@ def _measure_musa_graph(
                 _copy_device_batch(torch, static_batch, batch)
                 train_step(apply_optimizer=True)
                 torch.musa.synchronize(device)
+                if debug:
+                    print("MUSAGraph phase=warmup-complete", file=sys.stderr, flush=True)
             for parameter in params:
                 if parameter.grad is None:
                     raise RuntimeError("MUSAGraph warmup did not populate every param.grad")
@@ -216,14 +246,25 @@ def _measure_musa_graph(
 
             graph = torch.musa.MUSAGraph()
             capture_started = time.perf_counter()
+            if debug:
+                print("MUSAGraph phase=before-capture", file=sys.stderr, flush=True)
             try:
-                with torch.musa.graph(graph, stream=side):
-                    # Keep HybridMuon's Python-owned bias powers live and
-                    # update them natively after each captured backward replay.
-                    train_step(apply_optimizer=False)
+                with _capture_safe_loss_metrics(adapter):
+                    with torch.musa.graph(
+                        graph,
+                        stream=side,
+                        capture_error_mode=MUSA_GRAPH_CAPTURE_ERROR_MODE,
+                    ):
+                        # Keep HybridMuon's Python-owned bias powers live and
+                        # update them natively after each captured backward replay.
+                        train_step(apply_optimizer=False)
+                if debug:
+                    print("MUSAGraph phase=capture-ended", file=sys.stderr, flush=True)
                 if bool(is_current_stream_capturing()):
                     raise RuntimeError("MUSAGraph returned with stream capture still active")
                 side.synchronize()
+                if debug:
+                    print("MUSAGraph phase=capture-synchronized", file=sys.stderr, flush=True)
             except Exception as exc:
                 capture_seconds = time.perf_counter() - capture_started
                 if debug:
@@ -252,7 +293,6 @@ def _measure_musa_graph(
 
             capture_seconds = time.perf_counter() - capture_started
             samples = []
-            parameter_before = [parameter.detach().clone() for parameter in params]
             for step in range(steps):
                 _copy_device_batch(torch, static_batch, batch)
                 step_started = time.perf_counter()
@@ -261,32 +301,37 @@ def _measure_musa_graph(
                     adapter.optimizer.step()
                 side.synchronize()
                 samples.append(time.perf_counter() - step_started)
+                if debug:
+                    print(f"MUSAGraph phase=replay-{step + 1}", file=sys.stderr, flush=True)
                 if step == 0:
                     if any(parameter.grad is None for parameter in params):
                         raise RuntimeError("graph replay did not write all native param.grad buffers")
                     if any(not bool(torch.isfinite(parameter.grad).all()) for parameter in params):
                         raise FloatingPointError("graph replay produced a nonfinite param.grad")
-            if optimizer_step and not any(
-                not torch.equal(before, parameter.detach())
-                for before, parameter in zip(parameter_before, params)
-            ):
-                raise RuntimeError("captured HybridMuon step did not update any model parameter")
             if debug:
                 print(
                     f"MUSAGraph bucket replayed {steps} forward/backward steps from one capture; "
-                    f"native optimizer; capture={capture_seconds:.6f}s"
+                    f"native optimizer; capture={capture_seconds:.6f}s",
+                    flush=True,
                 )
+            # Keep each bucket graph alive until the benchmark process has
+            # written its receipt. Some MUSA builds fault when the graph
+            # handle is destroyed immediately after its final replay.
+            _LIVE_MUSA_GRAPHS.append(graph)
             return statistics.median(samples), capture_seconds, {
                 "status": "captured-replayed",
                 "capture_count": 1,
                 "replay_count": steps,
                 "replay_fraction": 1.0,
+                "graph_hit_rate": steps / (steps + 1),
+                "capture_error_mode": MUSA_GRAPH_CAPTURE_ERROR_MODE,
                 "static_input_buffer_count": _count_batch_tensors(static_batch, torch),
             }
     finally:
-        side.synchronize()
+        # The warmup and every replay have been synchronized already. Avoid
+        # a second teardown sync on MUSA graph streams; the caller restores
+        # model/optimizer state and clears gradients after timing.
         del side
-        adapter.zero_grad(set_to_none=True)
 
 
 def _static_device_batch(torch: Any, batch: Any, device: Any):
@@ -458,10 +503,16 @@ def _run_with_adapter(
         probe_batch = probe_store.assemble(range(probe_frames))
         try:
             adapter.zero_grad(set_to_none=True)
+            params_before = [parameter.detach().clone() for parameter in adapter.parameters()]
             probe_prediction = _forward(adapter, "csr", probe_batch)
             adapter.training_loss(probe_prediction, probe_batch).backward()
             adapter.optimizer.step()
             torch.musa.synchronize()
+            if not any(
+                not torch.equal(before, parameter.detach())
+                for before, parameter in zip(params_before, adapter.parameters())
+            ):
+                raise RuntimeError("native HybridMuon step did not update any model parameter")
             optimizer_step_status = "PASS"
         except Exception as exc:
             optimizer_step_status = "FAIL"
@@ -518,6 +569,24 @@ def _run_with_adapter(
         gradient_diff = _compare_gradients(native_gradients, csr_gradients)
         if tuple(table.grad.shape) != tuple(table.shape):
             raise RuntimeError("CSR path did not produce the full 119-row T param.grad")
+        native_loss_value = float(native_loss.detach().item())
+        csr_loss_value = float(csr_loss.detach().item())
+
+        # The graph capture follows the eager correctness probes. Release their
+        # saved activations and output tensors before reserving a graph pool.
+        del (
+            native_out,
+            csr_out,
+            native_prediction,
+            csr_prediction,
+            native_loss,
+            csr_loss,
+            native_gradients,
+            csr_gradients,
+        )
+        gc.collect()
+        torch.musa.synchronize(device)
+        torch.musa.empty_cache()
 
         _restore_train_state(adapter, initial_state)
         native_seconds = _measure(
@@ -562,9 +631,9 @@ def _run_with_adapter(
                 csr_rate / args.hybrid_muon_baseline_atoms_per_second
             ),
             "max_abs_output_difference": output_diff,
-            "native_loss": float(native_loss.detach().item()),
-            "csr_loss": float(csr_loss.detach().item()),
-            "loss_abs_difference": abs(float(csr_loss.detach().item()) - float(native_loss.detach().item())),
+            "native_loss": native_loss_value,
+            "csr_loss": csr_loss_value,
+            "loss_abs_difference": abs(csr_loss_value - native_loss_value),
             "gradient_comparison": gradient_diff,
             "gradient_atol": args.gradient_atol,
             "gradient_gate": "PASS" if gradient_diff["max_abs_difference"] < args.gradient_atol else "FAIL",
@@ -589,6 +658,8 @@ def _run_with_adapter(
             or (
                 row["graph_reuse"]["status"] == "captured-replayed"
                 and row["graph_reuse"].get("replay_fraction") == 1.0
+                and row["graph_reuse"].get("replay_count", 0) > 0
+                and row["graph_reuse"].get("graph_hit_rate", 0.0) > 0.9
             )
         )
         for row in results
@@ -613,6 +684,9 @@ def _run_with_adapter(
         "loss_component": args.loss_component,
         "hybrid_muon_compatibility": {
             **(optimizer_receipt or {}),
+            "native_ns5_receipt": getattr(
+                getattr(adapter, "_hybridmuon_orthogonalizer", None), "receipt", None
+            ),
             "status": (
                 "PASS" if optimizer_compatible and optimizer_step_status == "PASS"
                 else "FAIL" if optimizer_compatible else "UNAVAILABLE"

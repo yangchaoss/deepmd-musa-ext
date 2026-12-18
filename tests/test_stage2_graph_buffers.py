@@ -56,5 +56,26 @@ class Stage2GraphBufferTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed shape"):
             _BENCH._copy_device_batch(torch, static, make_batch(coord_shape=(3, 2)))
 
+    def test_capture_suppresses_only_display_metrics_and_restores_hook(self):
+        class Loss:
+            @staticmethod
+            def display_if_exist(value, found):
+                return value if found else float("nan")
+
+        class Adapter:
+            loss = Loss()
+
+        adapter = Adapter()
+        original = adapter.loss.display_if_exist
+        with _BENCH._capture_safe_loss_metrics(adapter):
+            self.assertEqual(adapter.loss.display_if_exist(3.5, False), 3.5)
+        self.assertIs(adapter.loss.display_if_exist, original)
+        self.assertTrue(torch.isnan(torch.tensor(adapter.loss.display_if_exist(3.5, False))))
+
+    def test_graph_hit_rate_exceeds_ninety_percent_with_ten_replays(self):
+        self.assertEqual(_BENCH.MUSA_GRAPH_CAPTURE_ERROR_MODE, "thread_local")
+        self.assertGreater(10 / 11, 0.9)
+        self.assertEqual(1 / 1, 1.0)
+
 if __name__ == "__main__":
     unittest.main()

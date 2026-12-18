@@ -36,6 +36,7 @@ class DPA4CTrainingAdapter:
         compile_graph: bool = False,
         graph_compiler: Any = None,
         csr_force_reducer: Any = None,
+        csr_force_probe_only: bool = False,
         hybridmuon_orthogonalizer: Any = None,
     ) -> None:
         import torch
@@ -97,21 +98,16 @@ class DPA4CTrainingAdapter:
         self._radial_basis_original_call = None
         self._radial_basis_call_wrapper = None
         self._csr_force_reducer = csr_force_reducer
+        self._csr_force_probe_only = bool(csr_force_probe_only)
+        self._csr_force_contracts: list[dict[str, Any]] = []
         self._csr_force_wrapper = None
         self._csr_force_original_refs: list[tuple[dict[str, Any], str, Any]] = []
         if csr_force_reducer is not None:
-            if self.compile_graph and self.device.type == "musa":
-                # AOTAutograd's compiled lower currently traces nested edge
-                # reductions with local node capacities that do not match the
-                # fused FrameStore CSR axis. Keep the optimized model graph and
-                # use DeepMD's native force scatter until that contract matches.
-                self._csr_force_reducer = None
-                self.optimizer_receipt["csr_force_reducer"] = "native-edge-force-fallback"
-                self.optimizer_receipt["csr_force_reducer_status"] = (
-                    "disabled for compiled MUSA lower: CSR row capacity mismatch"
-                )
-            else:
-                self._install_csr_force_reducer(csr_force_reducer)
+            self._install_csr_force_reducer(csr_force_reducer)
+            self.optimizer_receipt["csr_force_contracts"] = self._csr_force_contracts
+            self.optimizer_receipt["csr_force_reducer_status"] = (
+                "probe-only" if self._csr_force_probe_only else "enabled-with-row-capacity-fallback"
+            )
         if self.device.type == "musa":
             self._install_musa_adam_freqs_compat()
 
@@ -137,7 +133,12 @@ class DPA4CTrainingAdapter:
             raise CSRGraphUnsupported(
                 "a CSR force reducer is already installed in this process"
             )
-        wrapper = make_csr_edge_energy_deriv(original, reducer)
+        wrapper = make_csr_edge_energy_deriv(
+            original,
+            reducer,
+            probe_only=self._csr_force_probe_only,
+            contract_receipt=self._csr_force_contracts,
+        )
         references = []
         for module in tuple(sys.modules.values()):
             namespace = getattr(module, "__dict__", None)
@@ -316,6 +317,9 @@ class DPA4CTrainingAdapter:
         if external_orthogonalizer is not None:
             if not callable(external_orthogonalizer):
                 raise CSRGraphUnsupported("external HybridMuon orthogonalizer is not callable")
+            bind_fallback = getattr(external_orthogonalizer, "bind_native_fallback", None)
+            if callable(bind_fallback):
+                bind_fallback(eager)
             orthogonalizer._compiled_call = external_orthogonalizer
             return (
                 "external:" + getattr(external_orthogonalizer, "__module__", "plugin")
@@ -391,6 +395,7 @@ class DPA4CTrainingAdapter:
             if not isinstance(reducer_spec, str):
                 raise ValueError("csr_force_reducer must be an importable.module:function string")
             reducer = import_reducer(reducer_spec)
+        force_probe_only = bool(config.get("csr_force_probe_only", False))
         orthogonalizer_spec = config.get("hybridmuon_orthogonalizer")
         external_orthogonalizer = None
         if orthogonalizer_spec is not None:
@@ -417,6 +422,7 @@ class DPA4CTrainingAdapter:
             optimizer=optimizer,
             compile_graph=bool(config.get("compile_graph", True)),
             csr_force_reducer=reducer,
+            csr_force_probe_only=force_probe_only,
             hybridmuon_orthogonalizer=external_orthogonalizer,
         )
 
@@ -1063,12 +1069,8 @@ class DPA4CTrainingAdapter:
             )
             for key in ("energy", "force")
         }
-        labels["find_energy"] = self.torch.full(
-            (), float(find_energy), device=self.device, dtype=labels["energy"].dtype
-        )
-        labels["find_force"] = self.torch.full(
-            (), float(find_force), device=self.device, dtype=labels["force"].dtype
-        )
+        labels["find_energy"] = float(find_energy)
+        labels["find_force"] = float(find_force)
         natoms = int(fields["atype"].shape[-1])
         result = self.loss(self.learning_rate, natoms, loss_prediction, labels)
         loss = result[0] if isinstance(result, (tuple, list)) else result
