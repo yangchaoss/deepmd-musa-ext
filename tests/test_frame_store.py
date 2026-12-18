@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""FrameStore batch assembly and edge-only padding tests."""
+
+import unittest
+
+import numpy as np
+
+from deepmd_musa_ext.nano.frame_store import (
+    FrameStore,
+    build_periodic_csr,
+    csr_from_rows,
+    auto1024_batch_size,
+)
+
+
+class FrameStoreTests(unittest.TestCase):
+    def make_store(self, nframes, natoms):
+        atype = np.tile(np.arange(natoms, dtype=np.int32), (nframes, 1))
+        coord = np.arange(nframes * natoms * 3, dtype=np.float32).reshape(nframes, natoms * 3)
+        energy = np.arange(nframes, dtype=np.float32).reshape(nframes, 1)
+        rows = [[(i + 1) % natoms] for i in range(natoms)]
+        csr = csr_from_rows(rows)
+        return FrameStore(
+            {"atype": atype, "coord": coord, "energy": energy},
+            [csr] * nframes,
+        )
+
+    def test_auto1024_bucket_shapes_preserve_atoms(self):
+        self.assertEqual(auto1024_batch_size(108), 10)
+        self.assertEqual(auto1024_batch_size(72), 15)
+        for nframes, natoms in ((10, 108), (15, 72)):
+            store = self.make_store(nframes, natoms)
+            batch = store.assemble(range(nframes))
+            self.assertEqual(batch.fields["coord"].shape, (nframes, natoms * 3))
+            self.assertEqual(batch.n_node.tolist(), [natoms] * nframes)
+            self.assertEqual(batch.atom_count, nframes * natoms)
+            self.assertEqual(int(batch.edge_mask.sum()), nframes * natoms)
+            self.assertEqual(batch.edge_bucket, 1 << (batch.edge_count - 1).bit_length())
+            self.assertFalse(batch.edge_mask[-1])
+            self.assertEqual(int(batch.row_ptr[-1]), batch.edge_count)
+
+    def test_explicit_edge_bucket_pads_edges_only(self):
+        store = self.make_store(10, 108)
+        batch = store.assemble(range(10), edge_bucket=2048)
+        self.assertEqual(batch.atom_count, 1080)
+        self.assertEqual(len(batch.n_node), 10)
+        self.assertEqual(len(batch.edge_mask), 2048)
+        self.assertEqual(int(batch.edge_mask.sum()), 1080)
+        self.assertFalse(batch.edge_mask[1080:].any())
+        self.assertEqual(batch.col_idx[1080:].tolist(), [0] * (2048 - 1080))
+        self.assertEqual(int(batch.row_ptr[-1]), 1080)
+
+    def test_periodic_csr_wraps(self):
+        coord = np.asarray([[0.1, 0, 0], [9.9, 0, 0]], dtype=np.float64)
+        csr = build_periodic_csr(coord, np.eye(3) * 10, 0.5)
+        self.assertEqual(csr.row_ptr.tolist(), [0, 1, 2])
+        self.assertEqual(csr.col_idx.tolist(), [1, 0])
+        self.assertEqual(csr.shift.tolist(), [[-1, 0, 0], [1, 0, 0]])
+
+    def test_rejects_bad_edges_or_capacity(self):
+        with self.assertRaises(ValueError):
+            csr_from_rows([[1], [2]])
+        store = self.make_store(10, 108)
+        with self.assertRaises(ValueError):
+            store.assemble(range(10), edge_bucket=1000)
+
+
+if __name__ == "__main__":
+    unittest.main()
