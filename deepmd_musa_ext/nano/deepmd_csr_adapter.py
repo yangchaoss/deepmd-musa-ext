@@ -962,7 +962,13 @@ class DPA4CTrainingAdapter:
             ).squeeze(1)
         safe_center = edge_src.clamp(0, max(atype.numel() - 1, 0))
         safe_neighbor = col_idx.clamp(0, max(atype.numel() - 1, 0))
-        edge_vec = coord.index_select(0, safe_neighbor) - coord.index_select(0, safe_center) + image
+        # Translate the neighbor first, then subtract the center, matching the
+        # ghost-coordinate arithmetic DeePMD's own graph builder uses. The two
+        # associations are algebraically identical but differ by ~1e-6 in FP32,
+        # which the second-order force gradient amplifies.
+        edge_vec = (
+            coord.index_select(0, safe_neighbor) + image
+        ) - coord.index_select(0, safe_center)
         edge_vec = edge_vec * mask[:, None].to(dtype=edge_vec.dtype)
         edge_index = torch.stack((safe_neighbor, safe_center), dim=0)
         atomic_model = self.model.atomic_model
