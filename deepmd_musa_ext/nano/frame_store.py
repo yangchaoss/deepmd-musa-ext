@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
+from numbers import Integral
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -28,12 +29,13 @@ class CSRFrame:
 
 @dataclass(frozen=True)
 class FrameBatch:
-    """Device batch plus an edge-padded CSR view for a later fused core."""
+    """Device batch with concatenated CSR and an edge-only padded E axis."""
 
     fields: Mapping[str, Any]
     frame_ids: Any
     n_node: Any
     row_ptr: Any
+    edge_src: Any
     col_idx: Any
     shift: Any
     edge_mask: Any
@@ -137,21 +139,35 @@ class FrameStore:
         self.nframes, self.natoms = map(int, shape)
         if len(csr_frames) != self.nframes:
             raise ValueError("one prebuilt CSR is required per frame")
-        self.csr_frames = tuple(
-            self._resident_csr(frame) for frame in csr_frames
-        )
+        checked_frames = []
+        for frame in csr_frames:
+            row_ptr = np.asarray(frame.row_ptr)
+            col_idx = np.asarray(frame.col_idx)
+            shift = np.asarray(frame.shift)
+            if (
+                row_ptr.ndim != 1
+                or len(row_ptr) != self.natoms + 1
+                or not np.issubdtype(row_ptr.dtype, np.integer)
+                or not np.issubdtype(col_idx.dtype, np.integer)
+                or not np.issubdtype(shift.dtype, np.integer)
+                or row_ptr[0] != 0
+                or np.any(row_ptr[1:] < row_ptr[:-1])
+                or int(row_ptr[-1]) != len(col_idx)
+                or shift.shape != (len(col_idx), 3)
+            ):
+                raise ValueError("invalid CSR row pointer or edge arrays")
+            if len(col_idx) and (
+                int(col_idx.min()) < 0 or int(col_idx.max()) >= self.natoms
+            ):
+                raise ValueError("CSR column outside local atom range")
+            for atom, (begin, end) in enumerate(zip(row_ptr[:-1], row_ptr[1:])):
+                if np.any(col_idx[int(begin) : int(end)] == atom):
+                    raise ValueError("CSR must not contain self edges")
+            checked_frames.append(self._resident_csr(frame))
+        self.csr_frames = tuple(checked_frames)
         for key, value in self.fields.items():
             if int(value.shape[0]) != self.nframes:
                 raise ValueError(f"field {key!r} has the wrong frame dimension")
-        for frame in self.csr_frames:
-            if len(frame.row_ptr) != self.natoms + 1:
-                raise ValueError("CSR node count differs from atype")
-            if int(frame.row_ptr[-1]) != len(frame.col_idx) or len(frame.shift) != len(frame.col_idx):
-                raise ValueError("inconsistent CSR edge arrays")
-            if len(frame.col_idx) and (
-                int(frame.col_idx.min()) < 0 or int(frame.col_idx.max()) >= self.natoms
-            ):
-                raise ValueError("CSR column outside local atom range")
 
     def _resident(self, value: Any) -> Any:
         if self._torch is not None:
@@ -171,7 +187,10 @@ class FrameStore:
         return 0 if edge_count == 0 else ((edge_count + alignment - 1) // alignment) * alignment
 
     def assemble(self, frame_ids: Sequence[int], *, edge_bucket: int | None = None) -> FrameBatch:
-        ids = [int(value) for value in frame_ids]
+        requested = tuple(frame_ids)
+        if any(isinstance(value, bool) or not isinstance(value, Integral) for value in requested):
+            raise ValueError("frame_ids must be integer indices")
+        ids = [int(value) for value in requested]
         if not ids or any(value < 0 or value >= self.nframes for value in ids):
             raise ValueError("frame_ids must be nonempty valid indices")
         if self._torch is not None:
@@ -189,11 +208,16 @@ class FrameStore:
                 shifts.append(frame.shift)
                 edge_offset += len(frame.col_idx)
             row_ptr = torch.cat((*row_parts, torch.as_tensor([edge_offset], device=self.device)))
+            src = torch.repeat_interleave(
+                torch.arange(len(row_ptr) - 1, dtype=torch.int64, device=self.device),
+                row_ptr[1:] - row_ptr[:-1],
+            )
             col_idx = torch.cat(cols) if cols else torch.empty(0, dtype=torch.int32, device=self.device)
             shift = torch.cat(shifts) if shifts else torch.empty((0, 3), dtype=torch.int32, device=self.device)
             n_node = torch.full((len(ids),), self.natoms, dtype=torch.int32, device=self.device)
             ids_out = torch.as_tensor(ids, dtype=torch.int32, device=self.device)
             mask = lambda n: torch.ones(n, dtype=torch.bool, device=self.device)
+            zeros_src = lambda n: torch.zeros(n, dtype=src.dtype, device=self.device)
             zeros_col = lambda n: torch.zeros(n, dtype=col_idx.dtype, device=self.device)
             zeros_shift = lambda n: torch.zeros((n, 3), dtype=shift.dtype, device=self.device)
         else:
@@ -210,25 +234,34 @@ class FrameStore:
                 shifts.append(frame.shift)
                 edge_offset += len(frame.col_idx)
             row_ptr = np.concatenate((*row_parts, np.asarray([edge_offset], dtype=np.int64)))
+            src = np.repeat(np.arange(len(row_ptr) - 1, dtype=np.int64), np.diff(row_ptr))
             col_idx = np.concatenate(cols) if cols else np.empty(0, dtype=np.int32)
             shift = np.concatenate(shifts) if shifts else np.empty((0, 3), dtype=np.int32)
             n_node = np.full((len(ids),), self.natoms, dtype=np.int32)
             ids_out = index.astype(np.int32)
             mask = lambda n: np.ones(n, dtype=np.bool_)
+            zeros_src = lambda n: np.zeros(n, dtype=src.dtype)
             zeros_col = lambda n: np.zeros(n, dtype=col_idx.dtype)
             zeros_shift = lambda n: np.zeros((n, 3), dtype=shift.dtype)
 
         edge_count = int(edge_offset)
+        if edge_bucket is not None and (
+            isinstance(edge_bucket, bool) or not isinstance(edge_bucket, Integral)
+        ):
+            raise ValueError("edge bucket must be an integer")
         capacity = self._bucket(edge_count) if edge_bucket is None else int(edge_bucket)
         if capacity < edge_count or capacity < 0:
             raise ValueError("edge bucket cannot be smaller than the valid edge count")
+        if capacity and capacity % 1024:
+            raise ValueError("edge bucket must be zero or a multiple of 1024")
         pad = capacity - edge_count
         if pad:
+            src = self._concat(src, zeros_src(pad))
             col_idx = self._concat(col_idx, zeros_col(pad))
             shift = self._concat(shift, zeros_shift(pad))
         edge_mask = self._concat(mask(edge_count), self._false_mask(pad))
         return FrameBatch(
-            fields, ids_out, n_node, row_ptr, col_idx, shift, edge_mask,
+            fields, ids_out, n_node, row_ptr, src, col_idx, shift, edge_mask,
             edge_count, capacity,
         )
 

@@ -49,6 +49,7 @@ class FrameStoreTests(unittest.TestCase):
         self.assertEqual(int(batch.edge_mask.sum()), 1080)
         self.assertFalse(batch.edge_mask[1080:].any())
         self.assertEqual(batch.col_idx[1080:].tolist(), [0] * (2048 - 1080))
+        self.assertEqual(batch.edge_src[1080:].tolist(), [0] * (2048 - 1080))
         self.assertEqual(int(batch.row_ptr[-1]), 1080)
 
     def test_default_edge_bucket_limits_padding(self):
@@ -73,6 +74,31 @@ class FrameStoreTests(unittest.TestCase):
         store = self.make_store(10, 108)
         with self.assertRaises(ValueError):
             store.assemble(range(10), edge_bucket=1000)
+        with self.assertRaises(ValueError):
+            store.assemble(range(10), edge_bucket=2047)
+        with self.assertRaises(ValueError):
+            store.assemble([0.5])
+
+    def test_concatenated_row_sources_match_each_frame(self):
+        csr = csr_from_rows([[1, 2], [0], [0, 1]])
+        store = FrameStore(
+            {"atype": np.zeros((2, 3), dtype=np.int32)}, [csr, csr]
+        )
+        batch = store.assemble([1, 0], edge_bucket=1024)
+        self.assertEqual(batch.row_ptr.tolist(), [0, 2, 3, 5, 7, 8, 10])
+        self.assertEqual(batch.edge_src[:10].tolist(), [0, 0, 1, 2, 2, 3, 3, 4, 5, 5])
+        self.assertEqual(batch.col_idx[:10].tolist(), [1, 2, 0, 0, 1, 4, 5, 3, 3, 4])
+        self.assertEqual(batch.n_node.tolist(), [3, 3])
+        self.assertEqual(batch.atom_count, 6)
+
+    def test_rejects_malformed_csr_frame(self):
+        malformed = type("CSR", (), {
+            "row_ptr": np.asarray([0, 2, 1, 1]),
+            "col_idx": np.asarray([1], dtype=np.int32),
+            "shift": np.zeros((1, 3), dtype=np.int32),
+        })()
+        with self.assertRaises(ValueError):
+            FrameStore({"atype": np.zeros((1, 3), dtype=np.int32)}, [malformed])
 
 
 if __name__ == "__main__":

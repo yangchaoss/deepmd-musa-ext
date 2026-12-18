@@ -18,16 +18,31 @@ optimizer, batch or runtime combinations fail during provider preflight.
 ## Stage 2 frame pool prototype
 
 `deepmd_musa_ext.nano.frame_store.FrameStore` keeps fixed-size frame fields and
-prebuilt per-frame CSR on the selected device. `assemble(frame_ids)` gathers
-frames on device, concatenates their fields and local neighbor rows, and pads
-only the edge arrays to an optional bucket (1024-edge alignment by default).
-`n_node` and the valid-edge mask
-preserve the real atom and edge counts. `auto1024_batch_size(108)` gives 10
-frames and `auto1024_batch_size(72)` gives 15 frames, both 1,080 atoms per
-batch. `build_periodic_csr` is a small-system reference builder for offline
-neighbor preparation. This is a data/CSR prototype seam: the existing Nano
-engine and DeePMD graph do not yet consume this CSR view, and default
-HybridMuon integration remains future work.
+offline CSR on the selected device. `assemble(frame_ids)` concatenates frame
+rows and rebases local columns, materializes the source atom per edge, and pads
+only E-axis arrays to a multiple of 1,024. The valid mask excludes padding;
+`n_node` remains one real node count per frame. `auto1024_batch_size(108)` gives
+10 frames and `auto1024_batch_size(72)` gives 15 frames, both 1,080 atoms.
+
+`deepmd_musa_ext.nano.csr_core` defines the required model entry point
+`forward_csr_batch(batch)`. Its reference pair potential consumes the
+concatenated CSR directly, computes energy and analytic force in one tensor
+graph, and supports differentiating force loss through that force expression.
+Unsupported models can use `execute_frame_batch(..., native_fallback=...)`;
+only an explicit `CSRGraphUnsupported` selects fallback, while other errors
+propagate. `assign_param_gradients` preserves full parameter shapes, including
+all 119 rows of `T`, and stages standard `param.grad` tensors for the native
+optimizer without changing optimizer ownership.
+
+The reference potential and CPU tests verify CSR math, edge masking,
+double-backward behavior and the 119-row gradient handoff. They are not a DPA
+descriptor or a compiled MUSA kernel. The existing Nano trainer still requires
+an external DPA model adapter to route its descriptor and native loss through
+`forward_csr_batch`; production integration and HybridMuon update equivalence
+remain unverified. `benchmarks/stage2_auto1024.py` compares that adapter's CSR
+and native forward/backward paths on the same S5000 process, checks outputs and
+full `T.param.grad`, and reports the separate external 7,900 atoms/s E baseline.
+Its 5x gate is not considered passed until that hardware run completes.
 
 ## Use and validation
 

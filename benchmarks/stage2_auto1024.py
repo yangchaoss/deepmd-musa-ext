@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Benchmark a real CSR-aware DPA adapter on an S5000 MUSA device.
+
+Adapter contract (module:function): factory(device=...) returns an object with
+``forward_csr_batch(batch)``, ``forward_native_batch(fields, n_node=...)``,
+``training_loss(prediction, batch)``, ``zero_grad(set_to_none=True)``,
+``parameters()``, and ``parameter_map`` containing the full ``T`` tensor with
+119 rows. Both paths use the same model weights and loss. The benchmark times
+forward plus backward and gradient production; it does not step an optimizer.
+
+Each NPZ contains at least ``atype``, ``coord``, ``cell``, ``energy``,
+``force``, ``row_ptr`` (frames x nodes+1), ``edge_offsets`` (frames+1),
+``col_idx`` and ``shift``. CSR columns are local to each frame.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import statistics
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from deepmd_musa_ext.nano.frame_store import CSRFrame, FrameStore
+
+
+def _factory(spec: str):
+    module_name, separator, name = spec.partition(":")
+    if not separator or not module_name or not name:
+        raise ValueError("adapter must be written as importable.module:factory")
+    factory = getattr(importlib.import_module(module_name), name)
+    if not callable(factory):
+        raise TypeError("adapter factory is not callable")
+    return factory
+
+
+def _load_store(path: Path, expected_atoms: int, device: Any):
+    with np.load(path, allow_pickle=False) as archive:
+        required = {"atype", "coord", "cell", "energy", "force", "row_ptr", "edge_offsets", "col_idx", "shift"}
+        missing = required.difference(archive.files)
+        if missing:
+            raise ValueError(f"{path}: missing arrays {sorted(missing)}")
+        arrays = {name: archive[name] for name in archive.files}
+    atype = arrays["atype"]
+    if atype.ndim != 2 or atype.shape[1] != expected_atoms:
+        raise ValueError(f"{path}: expected fixed frames with {expected_atoms} atoms")
+    nframes = atype.shape[0]
+    row_ptrs = arrays["row_ptr"]
+    offsets = arrays["edge_offsets"]
+    columns = arrays["col_idx"]
+    shifts = arrays["shift"]
+    if (
+        row_ptrs.shape != (nframes, expected_atoms + 1)
+        or offsets.shape != (nframes + 1,)
+        or offsets[0] != 0
+        or offsets[-1] != len(columns)
+        or len(shifts) != len(columns)
+        or np.any(offsets[1:] < offsets[:-1])
+    ):
+        raise ValueError(f"{path}: malformed packed CSR arrays")
+    csr_frames = []
+    for index in range(nframes):
+        begin, end = map(int, offsets[index : index + 2])
+        row = np.asarray(row_ptrs[index])
+        if row[0] != 0 or row[-1] != end - begin:
+            raise ValueError(f"{path}: inconsistent CSR endpoint at frame {index}")
+        csr_frames.append(CSRFrame(row, columns[begin:end], shifts[begin:end]))
+    fields = {
+        name: value
+        for name, value in arrays.items()
+        if name not in {"row_ptr", "edge_offsets", "col_idx", "shift"}
+    }
+    return FrameStore(fields, csr_frames, device=device)
+
+
+def _max_diff(left: Any, right: Any, torch: Any) -> float:
+    if left.shape != right.shape:
+        raise ValueError(f"native/CSR output shape mismatch: {left.shape} != {right.shape}")
+    value = torch.max(torch.abs(left.detach() - right.detach()))
+    return float(value.item())
+
+
+def _forward(adapter: Any, mode: str, batch: Any):
+    if mode == "csr":
+        return adapter.forward_csr_batch(batch)
+    return adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
+
+
+def _measure(torch: Any, adapter: Any, mode: str, batch: Any, warmup: int, steps: int):
+    samples = []
+    for step in range(warmup + steps):
+        adapter.zero_grad(set_to_none=True)
+        started = time.perf_counter()
+        prediction = _forward(adapter, mode, batch)
+        loss = adapter.training_loss(prediction, batch)
+        if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
+            raise TypeError("training_loss must return one scalar tensor")
+        loss.backward()
+        torch.musa.synchronize()
+        elapsed = time.perf_counter() - started
+        if step >= warmup:
+            samples.append(elapsed)
+    return statistics.median(samples)
+
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    import torch
+
+    device = torch.device(args.device)
+    if device.type != "musa" or not hasattr(torch, "musa") or not torch.musa.is_available():
+        raise RuntimeError("this benchmark must run on a MUSA S5000 device")
+    torch.musa.set_device(device)
+    factory = _factory(args.adapter)
+    adapter = factory(device=device)
+    required_methods = (
+        "forward_csr_batch", "forward_native_batch", "training_loss",
+        "zero_grad", "parameters",
+    )
+    if any(not callable(getattr(adapter, name, None)) for name in required_methods):
+        raise TypeError("adapter does not implement the complete Stage 2 benchmark contract")
+    param_map = getattr(adapter, "parameter_map", None)
+    if not isinstance(param_map, dict) or "T" not in param_map:
+        raise TypeError("adapter.parameter_map must expose the full 119-row T parameter")
+    table = param_map["T"]
+    if table.ndim != 2 or int(table.shape[0]) != 119:
+        raise ValueError("parameter_map['T'] must retain all 119 rows")
+
+    cases = ((108, args.input_108), (72, args.input_72))
+    results = []
+    for natoms, path in cases:
+        if path is None:
+            continue
+        nframes = 10 if natoms == 108 else 15
+        store = _load_store(path, natoms, device)
+        if store.nframes < nframes:
+            raise ValueError(f"{path}: need at least {nframes} prebuilt frames")
+        batch = store.assemble(range(nframes))
+        if batch.atom_count != 1080 or len(batch.n_node) != nframes:
+            raise ValueError("auto:1024 batch assembly changed its native node count")
+
+        native_out = adapter.forward_native_batch(batch.fields, n_node=batch.n_node)
+        csr_out = adapter.forward_csr_batch(batch)
+        if not isinstance(native_out, dict) or not isinstance(csr_out, dict):
+            raise TypeError("both forward paths must return an energy/force mapping")
+        for key in ("energy", "force"):
+            if key not in native_out or key not in csr_out:
+                raise ValueError(f"both paths must return {key!r}")
+        output_diff = {
+            key: _max_diff(native_out[key], csr_out[key], torch)
+            for key in ("energy", "force")
+        }
+
+        native_seconds = _measure(torch, adapter, "native", batch, args.warmup, args.steps)
+        csr_seconds = _measure(torch, adapter, "csr", batch, args.warmup, args.steps)
+        if table.grad is None or tuple(table.grad.shape) != tuple(table.shape):
+            raise RuntimeError("CSR path did not produce a full 119-row param.grad")
+        if not bool(torch.isfinite(table.grad).all()):
+            raise FloatingPointError("CSR path produced a nonfinite T gradient")
+        atoms = batch.atom_count
+        csr_rate = atoms / csr_seconds
+        native_rate = atoms / native_seconds
+        results.append({
+            "bucket": f"{nframes}x{natoms}",
+            "frames": nframes,
+            "atoms": atoms,
+            "valid_edges": batch.edge_count,
+            "edge_bucket": batch.edge_bucket,
+            "native_forward_backward_atoms_per_s": native_rate,
+            "csr_forward_backward_atoms_per_s": csr_rate,
+            "same_device_speedup": csr_rate / native_rate,
+            "external_e_baseline_atoms_per_s": args.baseline_atoms_per_second,
+            "speedup_vs_external_e_baseline": csr_rate / args.baseline_atoms_per_second,
+            "max_abs_output_difference": output_diff,
+            "optimizer_step_included": False,
+        })
+
+    if not results:
+        raise ValueError("supply --input-108, --input-72, or both")
+    passed = all(
+        row["speedup_vs_external_e_baseline"] >= args.target_speedup
+        for row in results
+    )
+    return {
+        "device": str(device),
+        "torch_version": torch.__version__,
+        "adapter": args.adapter,
+        "baseline_method": "external E-card native auto:1024 reference",
+        "baseline_atoms_per_second": args.baseline_atoms_per_second,
+        "target_speedup": args.target_speedup,
+        "warmup_steps": args.warmup,
+        "measured_steps": args.steps,
+        "scope": "same-process model forward + training loss + backward; no optimizer step",
+        "results": results,
+        "target_gate": "PASS" if passed else "FAIL",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adapter", required=True, help="importable.module:factory")
+    parser.add_argument("--input-108", type=Path, help="A01 108-atom frame/CSR NPZ")
+    parser.add_argument("--input-72", type=Path, help="A01 72-atom frame/CSR NPZ")
+    parser.add_argument("--device", default="musa:0")
+    parser.add_argument("--baseline-atoms-per-second", type=float, default=7900.0)
+    parser.add_argument("--target-speedup", type=float, default=5.0)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--steps", type=int, default=30)
+    parser.add_argument("--output", type=Path, default=Path("stage2-auto1024-result.json"))
+    args = parser.parse_args(argv)
+    if args.steps < 1 or args.warmup < 0 or args.baseline_atoms_per_second <= 0 or args.target_speedup <= 0:
+        parser.error("steps, baseline and target must be positive; warmup cannot be negative")
+    try:
+        result = run(args)
+    except Exception as exc:
+        print(f"Stage 2 benchmark blocked: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    for row in result["results"]:
+        print(
+            f"{row['bucket']} CSR={row['csr_forward_backward_atoms_per_s']:.1f} atoms/s "
+            f"native={row['native_forward_backward_atoms_per_s']:.1f} atoms/s "
+            f"same-device={row['same_device_speedup']:.2f}x "
+            f"E-baseline={row['speedup_vs_external_e_baseline']:.2f}x "
+            f"valid_E={row['valid_edges']} bucket_E={row['edge_bucket']}"
+        )
+    print(f"target {result['target_speedup']:.1f}x: {result['target_gate']}; report={args.output}")
+    return 0 if result["target_gate"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
