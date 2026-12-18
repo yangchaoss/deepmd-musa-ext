@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import inspect
+import importlib
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -34,6 +35,8 @@ class DPA4CTrainingAdapter:
         optimizer: Any = None,
         compile_graph: bool = False,
         graph_compiler: Any = None,
+        csr_force_reducer: Any = None,
+        hybridmuon_orthogonalizer: Any = None,
     ) -> None:
         import torch
 
@@ -69,9 +72,12 @@ class DPA4CTrainingAdapter:
         self._trainable = tuple(value for _, value in params)
         self.optimizer = optimizer
         self.optimizer_receipt = self._check_optimizer(optimizer)
+        self._hybridmuon_orthogonalizer = hybridmuon_orthogonalizer
         if optimizer is not None and self.device.type == "musa":
             self.optimizer_receipt["step_orthogonalizer"] = (
-                self._use_eager_hybrid_muon_orthogonalizer(optimizer)
+                self._use_eager_hybrid_muon_orthogonalizer(
+                    optimizer, hybridmuon_orthogonalizer
+                )
             )
         self.compile_graph = bool(compile_graph)
         self._graph_compiler = graph_compiler
@@ -90,8 +96,73 @@ class DPA4CTrainingAdapter:
         self._radial_basis_module = None
         self._radial_basis_original_call = None
         self._radial_basis_call_wrapper = None
+        self._csr_force_reducer = csr_force_reducer
+        self._csr_force_wrapper = None
+        self._csr_force_original_refs: list[tuple[dict[str, Any], str, Any]] = []
+        if csr_force_reducer is not None:
+            if self.compile_graph and self.device.type == "musa":
+                # AOTAutograd's compiled lower currently traces nested edge
+                # reductions with local node capacities that do not match the
+                # fused FrameStore CSR axis. Keep the optimized model graph and
+                # use DeepMD's native force scatter until that contract matches.
+                self._csr_force_reducer = None
+                self.optimizer_receipt["csr_force_reducer"] = "native-edge-force-fallback"
+                self.optimizer_receipt["csr_force_reducer_status"] = (
+                    "disabled for compiled MUSA lower: CSR row capacity mismatch"
+                )
+            else:
+                self._install_csr_force_reducer(csr_force_reducer)
         if self.device.type == "musa":
             self._install_musa_adam_freqs_compat()
+
+    def _install_csr_force_reducer(self, reducer: Any) -> None:
+        """Patch loaded DeePMD call sites only when Stage 2 CSR is active."""
+        if not callable(reducer):
+            raise TypeError("csr_force_reducer must be callable")
+        import importlib
+        import sys
+
+        from .csr_force import make_csr_edge_energy_deriv
+
+        try:
+            edge_module = importlib.import_module(
+                "deepmd.pt_expt.model.edge_transform_output"
+            )
+            original = edge_module.edge_energy_deriv
+        except (ImportError, AttributeError) as exc:
+            raise CSRGraphUnsupported(
+                "installed DeePMD lacks the verified edge_energy_deriv hook"
+            ) from exc
+        if getattr(original, "__deepmd_musa_csr_force__", False):
+            raise CSRGraphUnsupported(
+                "a CSR force reducer is already installed in this process"
+            )
+        wrapper = make_csr_edge_energy_deriv(original, reducer)
+        references = []
+        for module in tuple(sys.modules.values()):
+            namespace = getattr(module, "__dict__", None)
+            if not isinstance(namespace, dict):
+                continue
+            for name, value in tuple(namespace.items()):
+                if value is original:
+                    namespace[name] = wrapper
+                    references.append((namespace, name, original))
+        if not references:
+            raise CSRGraphUnsupported(
+                "no loaded DeePMD edge_energy_deriv reference was available to patch"
+            )
+        self._csr_force_wrapper = wrapper
+        self._csr_force_original_refs = references
+        self.optimizer_receipt["csr_force_reducer"] = getattr(
+            reducer, "__module__", "external"
+        ) + "." + getattr(reducer, "__name__", type(reducer).__name__)
+
+    def _csr_force_context(self):
+        if self._csr_force_wrapper is None:
+            return nullcontext()
+        from .csr_force import csr_force_graph_scope
+
+        return csr_force_graph_scope()
 
     @staticmethod
     def _radial_basis_direct_parameter_call(owner: Any, distance: Any) -> Any:
@@ -218,7 +289,9 @@ class DPA4CTrainingAdapter:
         }
 
     @staticmethod
-    def _use_eager_hybrid_muon_orthogonalizer(optimizer: Any) -> str:
+    def _use_eager_hybrid_muon_orthogonalizer(
+        optimizer: Any, external_orthogonalizer: Any = None
+    ) -> str:
         """Keep the native Muon update outside the MUSA Dynamo graph.
 
         The installed HybridMuon implementation compiles its Gram
@@ -239,6 +312,14 @@ class DPA4CTrainingAdapter:
         if not callable(eager) or not callable(compiled):
             raise CSRGraphUnsupported(
                 "MUSA HybridMuon Gram orthogonalizer has no verified eager/compiled pair"
+            )
+        if external_orthogonalizer is not None:
+            if not callable(external_orthogonalizer):
+                raise CSRGraphUnsupported("external HybridMuon orthogonalizer is not callable")
+            orthogonalizer._compiled_call = external_orthogonalizer
+            return (
+                "external:" + getattr(external_orthogonalizer, "__module__", "plugin")
+                + "." + getattr(external_orthogonalizer, "__name__", type(external_orthogonalizer).__name__)
             )
         orthogonalizer._compiled_call = eager
         return "native_eager_gram_outside_compile"
@@ -302,6 +383,32 @@ class DPA4CTrainingAdapter:
             if optimizer_options is None
             else cls._make_hybrid_muon(model, optimizer_options, learning_rate)
         )
+        reducer_spec = config.get("csr_force_reducer")
+        reducer = None
+        if reducer_spec is not None:
+            from .csr_force import import_reducer
+
+            if not isinstance(reducer_spec, str):
+                raise ValueError("csr_force_reducer must be an importable.module:function string")
+            reducer = import_reducer(reducer_spec)
+        orthogonalizer_spec = config.get("hybridmuon_orthogonalizer")
+        external_orthogonalizer = None
+        if orthogonalizer_spec is not None:
+            if not isinstance(orthogonalizer_spec, str):
+                raise ValueError(
+                    "hybridmuon_orthogonalizer must be an importable.module:factory string"
+                )
+            module_name, separator, attribute = orthogonalizer_spec.partition(":")
+            if not separator or not module_name or not attribute:
+                raise ValueError(
+                    "hybridmuon_orthogonalizer must use importable.module:factory syntax"
+                )
+            factory = getattr(importlib.import_module(module_name), attribute)
+            if not callable(factory):
+                raise TypeError("hybridmuon_orthogonalizer factory is not callable")
+            external_orthogonalizer = factory(
+                build_dir=config.get("hybridmuon_build_dir")
+            )
         return cls(
             model,
             loss,
@@ -309,6 +416,8 @@ class DPA4CTrainingAdapter:
             learning_rate=learning_rate,
             optimizer=optimizer,
             compile_graph=bool(config.get("compile_graph", True)),
+            csr_force_reducer=reducer,
+            hybridmuon_orthogonalizer=external_orthogonalizer,
         )
 
     @staticmethod
@@ -455,6 +564,17 @@ class DPA4CTrainingAdapter:
 
     def close(self) -> None:
         """Restore process-global Inductor hooks after the adapter's last backward."""
+        for namespace, name, original in reversed(self._csr_force_original_refs):
+            if namespace.get(name) is self._csr_force_wrapper:
+                namespace[name] = original
+        self._csr_force_original_refs.clear()
+        self._csr_force_wrapper = None
+        self._csr_force_reducer = None
+        external_orthogonalizer = self._hybridmuon_orthogonalizer
+        close_external = getattr(external_orthogonalizer, "close", None)
+        if callable(close_external):
+            close_external()
+        self._hybridmuon_orthogonalizer = None
         radial = self._radial_basis_module
         wrapper = self._radial_basis_call_wrapper
         if radial is not None and wrapper is not None:
@@ -884,22 +1004,24 @@ class DPA4CTrainingAdapter:
                     f"graph-lower API cannot accept required input {name!r}"
                 )
         if self.compile_graph:
-            return self._forward_compiled_graph(
-                inputs,
-                atype,
-                n_node,
-                edge_index,
-                edge_vec,
-                mask,
-                destination_order,
-                destination_row_ptr,
-                source_order,
-                source_row_ptr,
-                topologies,
+            with self._csr_force_context():
+                return self._forward_compiled_graph(
+                    inputs,
+                    atype,
+                    n_node,
+                    edge_index,
+                    edge_vec,
+                    mask,
+                    destination_order,
+                    destination_row_ptr,
+                    source_order,
+                    source_row_ptr,
+                    topologies,
+                )
+        with self._csr_force_context():
+            raw = forward(
+                atype, n_node, n_node, edge_index, edge_vec, mask, **forward_kwargs
             )
-        raw = forward(
-            atype, n_node, n_node, edge_index, edge_vec, mask, **forward_kwargs
-        )
         translate = getattr(self.model, "_translate_eager_call", None)
         if callable(translate):
             prediction = translate(raw, atype, do_atomic_virial=False)

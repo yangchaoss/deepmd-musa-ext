@@ -7,7 +7,9 @@ Adapter contract (module:function): factory(device=...) returns an object with
 ``training_loss(prediction, batch)``, ``zero_grad(set_to_none=True)``,
 ``parameters()``, and ``parameter_map`` containing the full ``T`` tensor with
 119 rows. Both paths use the same model weights and loss. The benchmark times
-forward plus backward and gradient production; it does not step an optimizer.
+forward, backward, gradient production and the verified native optimizer step.
+Graph mode captures a fixed-bucket forward/loss/backward graph and applies the
+native HybridMuon update eagerly so its Python-owned state advances correctly.
 
 Each NPZ contains at least ``atype``, ``coord``, ``cell``, ``energy``,
 ``force``, ``row_ptr`` (frames x nodes+1), ``edge_offsets`` (frames+1),
@@ -18,11 +20,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import importlib
 import json
 import statistics
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -144,89 +148,197 @@ def _measure_musa_graph(
     batch: Any,
     steps: int,
     *,
+    warmup: int,
     optimizer_step: bool,
     loss_component: str,
     debug: bool = False,
-) -> tuple[float, float]:
-    """Capture one forward per step so its saved autograd tensors are never replayed."""
+) -> tuple[float, float, dict[str, Any]]:
+    """Capture one forward/backward graph for this fixed-shape E bucket."""
     if not hasattr(torch.musa, "MUSAGraph") or not hasattr(torch.musa, "graph"):
-        raise RuntimeError("installed MUSA runtime does not expose MUSAGraph capture")
+        eager = _measure(
+            torch, adapter, "csr", batch, warmup, steps,
+            optimizer_step=optimizer_step, loss_component=loss_component,
+        )
+        return eager, 0.0, {
+            "status": "eager-fallback",
+            "reason": "installed MUSA runtime does not expose MUSAGraph capture",
+            "capture_count": 0,
+            "replay_count": 0,
+        }
     device = batch.fields["coord"].device
+    try:
+        from torch_musa.musa_graph.graphs import is_current_stream_capturing
+    except ImportError:
+        eager = _measure(
+            torch, adapter, "csr", batch, warmup, steps,
+            optimizer_step=optimizer_step, loss_component=loss_component,
+        )
+        return eager, 0.0, {
+            "status": "eager-fallback",
+            "reason": "MUSA capture-state probe is unavailable",
+            "capture_count": 0,
+            "replay_count": 0,
+        }
+
+    static_batch = _static_device_batch(torch, batch, device)
     params = tuple(adapter.parameters())
     side = torch.musa.Stream(device=device)
     side.wait_stream(torch.musa.current_stream(device))
 
-    def forward_backward(prediction: Any | None = None, *, retain_graph: bool = False):
-        if prediction is None:
-            prediction = _forward(adapter, "csr", batch)
-        loss = _training_loss(adapter, prediction, batch, loss_component)
+    def train_step(*, apply_optimizer: bool):
+        adapter.zero_grad(set_to_none=False)
+        prediction = _forward(adapter, "csr", static_batch)
+        loss = _training_loss(adapter, prediction, static_batch, loss_component)
         if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
             raise TypeError("training_loss must return one scalar tensor")
         backward = getattr(adapter, "backward", None)
         if callable(backward):
-            backward(loss, retain_graph=retain_graph)
+            backward(loss)
         else:
-            loss.backward(retain_graph=retain_graph)
+            loss.backward()
+        if apply_optimizer and optimizer_step:
+            adapter.optimizer.step()
 
+    initial_state = _snapshot_train_state(adapter)
     try:
         adapter.zero_grad(set_to_none=True)
         with torch.musa.stream(side):
-            for _ in range(3):
-                forward_backward()
+            for _ in range(warmup):
+                adapter.zero_grad(set_to_none=True)
+                _copy_device_batch(torch, static_batch, batch)
+                train_step(apply_optimizer=True)
                 torch.musa.synchronize(device)
-                adapter.zero_grad(set_to_none=False)
             for parameter in params:
                 if parameter.grad is None:
                     raise RuntimeError("MUSAGraph warmup did not populate every param.grad")
                 parameter.grad.zero_()
             side.synchronize()
 
-            from torch_musa.musa_graph.graphs import is_current_stream_capturing
-
-            samples = []
-            capture_samples = []
-            for step in range(steps):
-                adapter.zero_grad(set_to_none=False)
-                graph = torch.musa.MUSAGraph()
-                step_started = time.perf_counter()
-                capture_started = time.perf_counter()
+            graph = torch.musa.MUSAGraph()
+            capture_started = time.perf_counter()
+            try:
                 with torch.musa.graph(graph, stream=side):
-                    static_prediction = _forward(adapter, "csr", batch)
-                capture_active = bool(is_current_stream_capturing())
-                if debug:
-                    print(f"MUSAGraph step {step} capture active after context: {capture_active}")
-                if capture_active:
-                    raise RuntimeError(
-                        "MUSAGraph context returned while the MUSA stream remained capturing"
-                    )
+                    # Keep HybridMuon's Python-owned bias powers live and
+                    # update them natively after each captured backward replay.
+                    train_step(apply_optimizer=False)
+                if bool(is_current_stream_capturing()):
+                    raise RuntimeError("MUSAGraph returned with stream capture still active")
                 side.synchronize()
-                capture_samples.append(time.perf_counter() - capture_started)
-                if any(parameter.grad is None for parameter in params):
-                    raise RuntimeError("warmup backward did not allocate native param.grad buffers")
+            except Exception as exc:
+                capture_seconds = time.perf_counter() - capture_started
                 if debug:
                     print(
-                        "MUSAGraph replay capture state:",
-                        bool(is_current_stream_capturing()),
+                        f"MUSAGraph capture failed; restoring train state before eager fallback: {exc}",
+                        file=sys.stderr,
                     )
+                    traceback.print_exc()
+                if bool(is_current_stream_capturing()):
+                    raise RuntimeError(
+                        "capture failed and the MUSA stream is still capturing; refusing unsafe fallback"
+                    ) from exc
+                side.synchronize()
+                del graph
+                _restore_train_state(adapter, initial_state)
+                eager = _measure(
+                    torch, adapter, "csr", batch, warmup, steps,
+                    optimizer_step=optimizer_step, loss_component=loss_component,
+                )
+                return eager, capture_seconds, {
+                    "status": "eager-fallback",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                    "capture_count": 1,
+                    "replay_count": 0,
+                }
+
+            capture_seconds = time.perf_counter() - capture_started
+            samples = []
+            parameter_before = [parameter.detach().clone() for parameter in params]
+            for step in range(steps):
+                _copy_device_batch(torch, static_batch, batch)
+                step_started = time.perf_counter()
                 graph.replay()
-                loss = _training_loss(adapter, static_prediction, batch, loss_component)
-                if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
-                    raise TypeError("training_loss must return one scalar tensor")
-                backward = getattr(adapter, "backward", None)
-                if callable(backward):
-                    backward(loss, retain_graph=False)
-                else:
-                    loss.backward()
                 if optimizer_step:
                     adapter.optimizer.step()
                 side.synchronize()
                 samples.append(time.perf_counter() - step_started)
-                del graph, static_prediction, loss
-        return statistics.median(samples), statistics.median(capture_samples)
+                if step == 0:
+                    if any(parameter.grad is None for parameter in params):
+                        raise RuntimeError("graph replay did not write all native param.grad buffers")
+                    if any(not bool(torch.isfinite(parameter.grad).all()) for parameter in params):
+                        raise FloatingPointError("graph replay produced a nonfinite param.grad")
+            if optimizer_step and not any(
+                not torch.equal(before, parameter.detach())
+                for before, parameter in zip(parameter_before, params)
+            ):
+                raise RuntimeError("captured HybridMuon step did not update any model parameter")
+            if debug:
+                print(
+                    f"MUSAGraph bucket replayed {steps} forward/backward steps from one capture; "
+                    f"native optimizer; capture={capture_seconds:.6f}s"
+                )
+            return statistics.median(samples), capture_seconds, {
+                "status": "captured-replayed",
+                "capture_count": 1,
+                "replay_count": steps,
+                "replay_fraction": 1.0,
+                "static_input_buffer_count": _count_batch_tensors(static_batch, torch),
+            }
     finally:
         side.synchronize()
         del side
         adapter.zero_grad(set_to_none=True)
+
+
+def _static_device_batch(torch: Any, batch: Any, device: Any):
+    fields = {
+        key: None if value is None else torch.as_tensor(value, device=device).detach().clone()
+        for key, value in batch.fields.items()
+    }
+    updates = {"fields": fields}
+    for name in (
+        "frame_ids", "n_node", "row_ptr", "edge_src", "edge_frame", "col_idx",
+        "shift", "edge_mask", "destination_order", "destination_row_ptr",
+        "source_order", "source_row_ptr",
+    ):
+        value = getattr(batch, name)
+        updates[name] = torch.as_tensor(value, device=device).detach().clone()
+    return dataclasses.replace(batch, **updates)
+
+
+def _copy_device_batch(torch: Any, target: Any, source: Any) -> None:
+    for key, destination in target.fields.items():
+        if destination is None:
+            if source.fields[key] is not None:
+                raise ValueError(f"fixed graph field {key!r} changed from None")
+            continue
+        value = torch.as_tensor(source.fields[key], device=destination.device, dtype=destination.dtype)
+        if value.shape != destination.shape:
+            raise ValueError(f"fixed graph field {key!r} changed shape")
+        destination.copy_(value)
+    for name in (
+        "frame_ids", "n_node", "row_ptr", "edge_src", "edge_frame", "col_idx",
+        "shift", "edge_mask", "destination_order", "destination_row_ptr",
+        "source_order", "source_row_ptr",
+    ):
+        destination = getattr(target, name)
+        value = torch.as_tensor(
+            getattr(source, name), device=destination.device, dtype=destination.dtype
+        )
+        if value.shape != destination.shape:
+            raise ValueError(f"fixed graph buffer {name!r} changed shape")
+        destination.copy_(value)
+
+
+def _count_batch_tensors(batch: Any, torch: Any) -> int:
+    values = list(batch.fields.values()) + [
+        getattr(batch, name)
+        for name in (
+            "frame_ids", "n_node", "row_ptr", "edge_src", "edge_frame", "col_idx",
+            "shift", "edge_mask", "destination_order", "destination_row_ptr",
+            "source_order", "source_row_ptr",
+        )
+    ]
+    return sum(1 for value in values if torch.is_tensor(value))
 
 
 def _gradients(adapter: Any, *, expected_count: int = 17) -> dict[str, Any]:
@@ -416,8 +528,9 @@ def _run_with_adapter(
         _restore_train_state(adapter, initial_state)
         graph_capture_seconds = None
         if args.musa_graph:
-            csr_seconds, graph_capture_seconds = _measure_musa_graph(
+            csr_seconds, graph_capture_seconds, graph_receipt = _measure_musa_graph(
                 torch, adapter, batch, args.steps,
+                warmup=args.warmup,
                 optimizer_step=include_optimizer_step,
                 loss_component=args.loss_component,
                 debug=args.debug_traceback,
@@ -428,6 +541,7 @@ def _run_with_adapter(
                 optimizer_step=include_optimizer_step,
                 loss_component=args.loss_component,
             )
+            graph_receipt = {"status": "not-requested", "capture_count": 0, "replay_count": 0}
         _restore_train_state(adapter, initial_state)
         atoms = batch.atom_count
         csr_rate = atoms / csr_seconds
@@ -457,8 +571,9 @@ def _run_with_adapter(
             "optimizer_step_included": include_optimizer_step,
             "musa_graph": bool(args.musa_graph),
             "graph_capture_seconds": graph_capture_seconds,
-            "musa_graph_scope": "per_step_capture_replay_forward" if args.musa_graph else None,
-            "graph_capture_included_in_csr_time": bool(args.musa_graph),
+            "musa_graph_scope": graph_receipt["status"] if args.musa_graph else None,
+            "graph_reuse": graph_receipt if args.musa_graph else None,
+            "graph_capture_included_in_csr_time": False,
             "edge_bucket_mode": args.edge_bucket_mode,
             "loss_component": args.loss_component,
             "bmm_stride_fixes": list(getattr(adapter, "_bmm_stride_fixes", ())),
@@ -469,6 +584,13 @@ def _run_with_adapter(
     passed = all(
         row["speedup_vs_external_e_baseline"] >= args.target_speedup
         and row["gradient_gate"] == "PASS"
+        and (
+            not args.musa_graph
+            or (
+                row["graph_reuse"]["status"] == "captured-replayed"
+                and row["graph_reuse"].get("replay_fraction") == 1.0
+            )
+        )
         for row in results
     ) and optimizer_compatible and optimizer_step_status == "PASS"
     return {
@@ -477,7 +599,10 @@ def _run_with_adapter(
             "compiled_graph_lower" if bool(getattr(adapter, "compile_graph", False))
             else "eager_graph_lower"
         ),
-        "csr_launch": "MUSAGraph_forward+eager_backward" if args.musa_graph else "eager",
+        "csr_launch": (
+            "one_forward_backward_MUSAGraph_per_fixed_bucket+native_HybridMuon"
+            if args.musa_graph else "eager"
+        ),
         "torch_version": torch.__version__,
         "adapter": args.adapter,
         "baseline_method": "R1-E native auto:1024 Adam and HybridMuon references",
@@ -501,9 +626,9 @@ def _run_with_adapter(
         "warmup_steps": args.warmup,
         "measured_steps": args.steps,
         "scope": (
-            "same-process compiled CSR per-step MUSAGraph capture/replay + native EnergyLoss/backward + HybridMuon step; capture included in timing"
+            "same-process compiled CSR forward/backward MUSAGraph captured once per E bucket; steady-state timing includes fixed-buffer refresh, replay and native HybridMuon step"
             if include_optimizer_step and args.musa_graph
-            else "same-process compiled CSR per-step MUSAGraph capture/replay + native EnergyLoss/backward; capture included in timing"
+            else "same-process compiled CSR forward/backward MUSAGraph captured once per E bucket; steady-state timing includes fixed-buffer refresh and replay"
             if args.musa_graph
             else "same-process model forward + training loss + backward + HybridMuon step"
             if include_optimizer_step
@@ -535,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--musa-graph", action="store_true",
-        help="capture each fixed CSR E bucket's forward; keep EnergyLoss, backward, and optimizer.step outside the graph",
+        help="capture each fixed CSR E bucket's forward/loss/backward once; run native optimizer.step eagerly after each replay",
     )
     parser.add_argument(
         "--debug-traceback", action="store_true",
