@@ -138,6 +138,97 @@ def _measure(
     return statistics.median(samples)
 
 
+def _measure_musa_graph(
+    torch: Any,
+    adapter: Any,
+    batch: Any,
+    steps: int,
+    *,
+    optimizer_step: bool,
+    loss_component: str,
+    debug: bool = False,
+) -> tuple[float, float]:
+    """Capture one forward per step so its saved autograd tensors are never replayed."""
+    if not hasattr(torch.musa, "MUSAGraph") or not hasattr(torch.musa, "graph"):
+        raise RuntimeError("installed MUSA runtime does not expose MUSAGraph capture")
+    device = batch.fields["coord"].device
+    params = tuple(adapter.parameters())
+    side = torch.musa.Stream(device=device)
+    side.wait_stream(torch.musa.current_stream(device))
+
+    def forward_backward(prediction: Any | None = None, *, retain_graph: bool = False):
+        if prediction is None:
+            prediction = _forward(adapter, "csr", batch)
+        loss = _training_loss(adapter, prediction, batch, loss_component)
+        if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
+            raise TypeError("training_loss must return one scalar tensor")
+        backward = getattr(adapter, "backward", None)
+        if callable(backward):
+            backward(loss, retain_graph=retain_graph)
+        else:
+            loss.backward(retain_graph=retain_graph)
+
+    try:
+        adapter.zero_grad(set_to_none=True)
+        with torch.musa.stream(side):
+            for _ in range(3):
+                forward_backward()
+                torch.musa.synchronize(device)
+                adapter.zero_grad(set_to_none=False)
+            for parameter in params:
+                if parameter.grad is None:
+                    raise RuntimeError("MUSAGraph warmup did not populate every param.grad")
+                parameter.grad.zero_()
+            side.synchronize()
+
+            from torch_musa.musa_graph.graphs import is_current_stream_capturing
+
+            samples = []
+            capture_samples = []
+            for step in range(steps):
+                adapter.zero_grad(set_to_none=False)
+                graph = torch.musa.MUSAGraph()
+                step_started = time.perf_counter()
+                capture_started = time.perf_counter()
+                with torch.musa.graph(graph, stream=side):
+                    static_prediction = _forward(adapter, "csr", batch)
+                capture_active = bool(is_current_stream_capturing())
+                if debug:
+                    print(f"MUSAGraph step {step} capture active after context: {capture_active}")
+                if capture_active:
+                    raise RuntimeError(
+                        "MUSAGraph context returned while the MUSA stream remained capturing"
+                    )
+                side.synchronize()
+                capture_samples.append(time.perf_counter() - capture_started)
+                if any(parameter.grad is None for parameter in params):
+                    raise RuntimeError("warmup backward did not allocate native param.grad buffers")
+                if debug:
+                    print(
+                        "MUSAGraph replay capture state:",
+                        bool(is_current_stream_capturing()),
+                    )
+                graph.replay()
+                loss = _training_loss(adapter, static_prediction, batch, loss_component)
+                if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
+                    raise TypeError("training_loss must return one scalar tensor")
+                backward = getattr(adapter, "backward", None)
+                if callable(backward):
+                    backward(loss, retain_graph=False)
+                else:
+                    loss.backward()
+                if optimizer_step:
+                    adapter.optimizer.step()
+                side.synchronize()
+                samples.append(time.perf_counter() - step_started)
+                del graph, static_prediction, loss
+        return statistics.median(samples), statistics.median(capture_samples)
+    finally:
+        side.synchronize()
+        del side
+        adapter.zero_grad(set_to_none=True)
+
+
 def _gradients(adapter: Any, *, expected_count: int = 17) -> dict[str, Any]:
     import torch
 
@@ -323,11 +414,20 @@ def _run_with_adapter(
             loss_component=args.loss_component,
         )
         _restore_train_state(adapter, initial_state)
-        csr_seconds = _measure(
-            torch, adapter, "csr", batch, args.warmup, args.steps,
-            optimizer_step=include_optimizer_step,
-            loss_component=args.loss_component,
-        )
+        graph_capture_seconds = None
+        if args.musa_graph:
+            csr_seconds, graph_capture_seconds = _measure_musa_graph(
+                torch, adapter, batch, args.steps,
+                optimizer_step=include_optimizer_step,
+                loss_component=args.loss_component,
+                debug=args.debug_traceback,
+            )
+        else:
+            csr_seconds = _measure(
+                torch, adapter, "csr", batch, args.warmup, args.steps,
+                optimizer_step=include_optimizer_step,
+                loss_component=args.loss_component,
+            )
         _restore_train_state(adapter, initial_state)
         atoms = batch.atom_count
         csr_rate = atoms / csr_seconds
@@ -355,6 +455,10 @@ def _run_with_adapter(
             "gradient_atol": args.gradient_atol,
             "gradient_gate": "PASS" if gradient_diff["max_abs_difference"] < args.gradient_atol else "FAIL",
             "optimizer_step_included": include_optimizer_step,
+            "musa_graph": bool(args.musa_graph),
+            "graph_capture_seconds": graph_capture_seconds,
+            "musa_graph_scope": "per_step_capture_replay_forward" if args.musa_graph else None,
+            "graph_capture_included_in_csr_time": bool(args.musa_graph),
             "edge_bucket_mode": args.edge_bucket_mode,
             "loss_component": args.loss_component,
             "bmm_stride_fixes": list(getattr(adapter, "_bmm_stride_fixes", ())),
@@ -373,6 +477,7 @@ def _run_with_adapter(
             "compiled_graph_lower" if bool(getattr(adapter, "compile_graph", False))
             else "eager_graph_lower"
         ),
+        "csr_launch": "MUSAGraph_forward+eager_backward" if args.musa_graph else "eager",
         "torch_version": torch.__version__,
         "adapter": args.adapter,
         "baseline_method": "R1-E native auto:1024 Adam and HybridMuon references",
@@ -396,7 +501,11 @@ def _run_with_adapter(
         "warmup_steps": args.warmup,
         "measured_steps": args.steps,
         "scope": (
-            "same-process model forward + training loss + backward + HybridMuon step"
+            "same-process compiled CSR per-step MUSAGraph capture/replay + native EnergyLoss/backward + HybridMuon step; capture included in timing"
+            if include_optimizer_step and args.musa_graph
+            else "same-process compiled CSR per-step MUSAGraph capture/replay + native EnergyLoss/backward; capture included in timing"
+            if args.musa_graph
+            else "same-process model forward + training loss + backward + HybridMuon step"
             if include_optimizer_step
             else "same-process model forward + training loss + backward"
         ),
@@ -425,6 +534,14 @@ def main(argv: list[str] | None = None) -> int:
         help="benchmark forward/backward without including the configured optimizer step",
     )
     parser.add_argument(
+        "--musa-graph", action="store_true",
+        help="capture each fixed CSR E bucket's forward; keep EnergyLoss, backward, and optimizer.step outside the graph",
+    )
+    parser.add_argument(
+        "--debug-traceback", action="store_true",
+        help="print a traceback when a benchmark path raises",
+    )
+    parser.add_argument(
         "--loss-component", choices=("combined", "energy", "force"), default="combined",
         help="select native EnergyLoss terms for gradient diagnosis; combined is the training objective",
     )
@@ -444,6 +561,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = run(args)
     except Exception as exc:
+        if args.debug_traceback:
+            import traceback
+
+            traceback.print_exc()
         print(f"Stage 2 benchmark blocked: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

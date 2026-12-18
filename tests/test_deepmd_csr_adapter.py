@@ -2,8 +2,10 @@
 """CPU contract checks for the production DeePMD graph/loss adapter."""
 
 import dataclasses
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -28,7 +30,11 @@ class FakeLoss:
 
 
 class FakeAtomicModel:
+    def __init__(self):
+        self.topology_builds = 0
+
     def build_topologies(self, coord, n_node, box, *, atype, pair_excl):
+        self.topology_builds += 1
         return {"n_node": n_node.clone(), "pair_excl": pair_excl}
 
 
@@ -169,6 +175,93 @@ class DPA4CAdapterTests(unittest.TestCase):
         )
         return adapter, loss
 
+    def test_official_checkpoint_model_default_prefix_is_normalized(self):
+        state = {
+            "_extra_state": {"model_params": "fixture"},
+            "model.Default.weight": torch.tensor([1.0, 2.0]),
+            "model.Default.bias": torch.tensor([3.0]),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pretrained-dev.pt"
+            torch.save({"model": state}, path)
+            loaded = DPA4CTrainingAdapter._load_checkpoint(path, device="cpu")
+        self.assertEqual(set(loaded), {"weight", "bias"})
+        self.assertTrue(torch.equal(loaded["weight"], state["model.Default.weight"]))
+        self.assertTrue(torch.equal(loaded["bias"], state["model.Default.bias"]))
+
+    def test_hybrid_muon_musa_fallback_uses_same_native_orthogonalizer(self):
+        class Orthogonalizer:
+            def _orthogonalize_impl(self, value):
+                return value + 1
+
+            def _compiled_call(self, value):
+                return value + 100
+
+        class Optimizer:
+            def __init__(self):
+                self.orthogonalizer = Orthogonalizer()
+
+            def _get_gram_orthogonalizer(self):
+                return self.orthogonalizer
+
+        optimizer = Optimizer()
+        native = optimizer.orthogonalizer._orthogonalize_impl
+        self.assertEqual(
+            DPA4CTrainingAdapter._use_eager_hybrid_muon_orthogonalizer(optimizer),
+            "native_eager_gram_outside_compile",
+        )
+        installed = optimizer.orthogonalizer._compiled_call
+        self.assertIs(installed.__self__, native.__self__)
+        self.assertIs(installed.__func__, native.__func__)
+        self.assertEqual(optimizer.orthogonalizer._compiled_call(2), 3)
+
+    def test_radial_basis_direct_parameter_matches_view_values_and_gradients(self):
+        class RadialBasis:
+            def __init__(self, basis_type):
+                self.adam_freqs = torch.nn.Parameter(
+                    torch.tensor([[0.7, 1.3, 2.1]], dtype=torch.float64)
+                )
+                self.basis_type = basis_type
+                self.pi_tensor = np.pi
+                self.gaussian_coeff = -0.5
+                self.apply_envelope = True
+
+            def envelope(self, distance):
+                return torch.exp(-distance.square() / 5.0)
+
+        distance = torch.tensor([[0.0], [0.3], [1.4]], dtype=torch.float64)
+        weight = torch.tensor([[1.0, -0.5, 0.3]], dtype=torch.float64)
+        array_api = types.ModuleType("array_api_compat")
+        array_api.array_namespace = lambda value: torch
+        for basis_type in ("bessel", "gaussian"):
+            direct = RadialBasis(basis_type)
+            viewed = RadialBasis(basis_type)
+            viewed.adam_freqs.data.copy_(direct.adam_freqs.data)
+            with patch.dict("sys.modules", {"array_api_compat": array_api}):
+                direct_result = DPA4CTrainingAdapter._radial_basis_direct_parameter_call(
+                    direct, distance
+                )
+            freqs = viewed.adam_freqs[...]
+            if basis_type == "bessel":
+                x = distance * freqs
+                z = x / viewed.pi_tensor
+                pz = viewed.pi_tensor * z
+                zero = z == 0.0
+                safe_pz = torch.where(zero, torch.ones_like(pz), pz)
+                sinc = torch.where(zero, torch.ones_like(pz), torch.sin(safe_pz) / safe_pz)
+                viewed_result = freqs * sinc * viewed.envelope(distance)
+            else:
+                delta = distance - freqs
+                viewed_result = torch.exp(delta.square() * viewed.gaussian_coeff) * viewed.envelope(distance)
+            direct_grad = torch.autograd.grad(
+                (direct_result * weight).sum(), direct.adam_freqs
+            )[0]
+            viewed_grad = torch.autograd.grad(
+                (viewed_result * weight).sum(), viewed.adam_freqs
+            )[0]
+            torch.testing.assert_close(direct_result, viewed_result, rtol=0, atol=1e-14)
+            torch.testing.assert_close(direct_grad, viewed_grad, rtol=0, atol=1e-14)
+
     def test_real_graph_contract_uses_neighbor_center_edges_and_edge_mask(self):
         adapter, _ = self.make_adapter()
         batch = make_batch(edge_bucket=1024)
@@ -190,6 +283,13 @@ class DPA4CAdapterTests(unittest.TestCase):
         self.assertEqual(tuple(prediction["n_node"].tolist()), (2, 2))
         self.assertEqual(adapter.parameter_map["T"].shape, (119, 8))
         self.assertEqual(len(adapter.parameter_map), 17)
+
+    def test_fixed_frame_topology_is_reused_for_graph_replay(self):
+        adapter, _ = self.make_adapter()
+        batch = make_batch(edge_bucket=1024)
+        adapter.forward_csr_batch(batch)
+        adapter.forward_csr_batch(batch)
+        self.assertEqual(adapter.model.atomic_model.topology_builds, 1)
 
     def test_native_energy_force_loss_keeps_per_frame_node_count(self):
         adapter, loss = self.make_adapter()
@@ -303,6 +403,59 @@ class DPA4CAdapterTests(unittest.TestCase):
         self.assertEqual(tuple(first["n_node"].tolist()), (2, 2))
         self.assertEqual(tuple(second["energy"].shape), (1, 1))
         self.assertTrue(torch.equal(model.last_graph["destination_order"], torch.arange(1024)))
+
+    def test_musa_donated_buffer_override_covers_lazy_compile_and_first_call(self):
+        from torch._functorch import config as functorch_config
+
+        adapter = DPA4CTrainingAdapter(
+            FakeDPA4C(), FakeLoss(), device="cpu", learning_rate=1e-3
+        )
+        adapter.device = types.SimpleNamespace(type="musa")
+        original_setting = functorch_config.donated_buffer
+        observed = []
+
+        class EdgeVector:
+            def detach(self):
+                return self
+
+            def requires_grad_(self, value):
+                return self
+
+        def compile_lower(_inputs):
+            observed.append(functorch_config.donated_buffer)
+
+            def lower(*_args):
+                observed.append(functorch_config.donated_buffer)
+                return {"energy": object(), "force": object()}
+
+            return lower
+
+        adapter._compiled_lower = compile_lower
+        adapter._compiled_task_buffers = lambda: ()
+        result = adapter._forward_compiled_graph(
+            {
+                "spin": None, "fparam": None, "aparam": None,
+                "charge_spin": None,
+            },
+            object(), object(), object(), EdgeVector(), object(),
+            object(), object(), object(), object(), [],
+        )
+        self.assertEqual(observed, [False, False])
+        self.assertIs(functorch_config.donated_buffer, original_setting)
+        self.assertIn("n_node", result)
+
+        class BackwardProbe:
+            retain_graph = None
+
+            def backward(self, *, retain_graph=False):
+                observed.append(functorch_config.donated_buffer)
+                self.retain_graph = retain_graph
+
+        backward_probe = BackwardProbe()
+        adapter.backward(backward_probe, retain_graph=True)
+        self.assertEqual(observed, [False, False, False])
+        self.assertTrue(backward_probe.retain_graph)
+        self.assertIs(functorch_config.donated_buffer, original_setting)
 
     def test_compile_trace_uses_model_dtype_and_restores_deepmd_global(self):
         training = types.ModuleType("deepmd.pt_expt.train.training")
@@ -480,6 +633,7 @@ class DPA4CAdapterTests(unittest.TestCase):
 
         adapter, _ = self.make_adapter()
         original = extern_kernels.bmm
+        alias_original = getattr(extern_kernels, "bmm_with_supported_strides", None)
         singleton = torch.as_strided(torch.arange(4.0), (2, 1, 2), (2, 0, 1))
         rhs = torch.ones((2, 2, 1))
         out = torch.empty((2, 1, 1))
@@ -487,12 +641,16 @@ class DPA4CAdapterTests(unittest.TestCase):
             adapter._install_extern_bmm_compat()
             wrapper = extern_kernels.bmm
             self.assertIsNot(wrapper, original)
+            self.assertIs(extern_kernels.bmm_with_supported_strides, wrapper)
             result = extern_kernels.bmm(singleton, rhs, out=out)
             self.assertTrue(torch.equal(result, torch.tensor([[[1.0]], [[5.0]]])))
             self.assertEqual(adapter._bmm_stride_fixes[-1]["mode"], "singleton-view")
         finally:
             adapter.close()
         self.assertIs(extern_kernels.bmm, original)
+        self.assertIs(
+            getattr(extern_kernels, "bmm_with_supported_strides", None), alias_original
+        )
 
 if __name__ == "__main__":
     unittest.main()

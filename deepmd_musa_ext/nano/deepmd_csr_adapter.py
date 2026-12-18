@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import inspect
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -68,6 +69,10 @@ class DPA4CTrainingAdapter:
         self._trainable = tuple(value for _, value in params)
         self.optimizer = optimizer
         self.optimizer_receipt = self._check_optimizer(optimizer)
+        if optimizer is not None and self.device.type == "musa":
+            self.optimizer_receipt["step_orthogonalizer"] = (
+                self._use_eager_hybrid_muon_orthogonalizer(optimizer)
+            )
         self.compile_graph = bool(compile_graph)
         self._graph_compiler = graph_compiler
         self._compiled_graph_lower = None
@@ -77,8 +82,79 @@ class DPA4CTrainingAdapter:
         self._extern_bmm_original = None
         self._extern_bmm_wrapper = None
         self._extern_bmm_had_original = False
+        self._extern_bmm_alias_original = None
+        self._extern_bmm_alias_had_original = False
         self._validated_batches: dict[int, Any] = {}
         self._validated_flat_inputs: dict[int, tuple[Any, Any]] = {}
+        self._topology_cache: dict[int, tuple[Any, Any]] = {}
+        self._radial_basis_module = None
+        self._radial_basis_original_call = None
+        self._radial_basis_call_wrapper = None
+        if self.device.type == "musa":
+            self._install_musa_adam_freqs_compat()
+
+    @staticmethod
+    def _radial_basis_direct_parameter_call(owner: Any, distance: Any) -> Any:
+        """Evaluate the native radial formula from the Parameter without a view."""
+        import array_api_compat
+
+        xp = array_api_compat.array_namespace(distance)
+        freqs = owner.adam_freqs
+        if owner.basis_type == "bessel":
+            x = distance * freqs
+            z = x / owner.pi_tensor
+            pz = owner.pi_tensor * z
+            zero = z == 0.0
+            safe_pz = xp.where(zero, xp.ones_like(pz), pz)
+            sinc = xp.where(zero, xp.ones_like(pz), xp.sin(safe_pz) / safe_pz)
+            raw = freqs * sinc
+        elif owner.basis_type == "gaussian":
+            delta = distance - freqs
+            raw = xp.exp(delta * delta * owner.gaussian_coeff)
+        else:
+            raise CSRGraphUnsupported(
+                f"unsupported radial basis type {owner.basis_type!r}"
+            )
+        if owner.apply_envelope:
+            return raw * owner.envelope(distance)
+        return raw
+
+    def _install_musa_adam_freqs_compat(self) -> None:
+        """Avoid tracing the trainable radial-frequency slice as a closed view."""
+        atomic_model = getattr(self.model, "atomic_model", None)
+        descriptor = getattr(atomic_model, "descriptor", None)
+        radial = getattr(descriptor, "radial_basis", None)
+        if radial is None:
+            return
+        radial_class = type(radial)
+        if not any(
+            cls.__name__ == "RadialBasis"
+            and cls.__module__ == "deepmd.dpmodel.descriptor.dpa4_nn.radial"
+            for cls in radial_class.__mro__
+        ):
+            raise CSRGraphUnsupported(
+                "MUSA DPA4C radial basis does not expose the verified RadialBasis contract"
+            )
+        parameter = getattr(radial, "adam_freqs", None)
+        if (
+            not isinstance(parameter, self.torch.Tensor)
+            or not parameter.requires_grad
+            or parameter.ndim != 2
+            or parameter.shape[0] != 1
+        ):
+            raise CSRGraphUnsupported(
+                "MUSA DPA4C adam_freqs is not a trainable single-row tensor"
+            )
+        original = getattr(radial, "call", None)
+        if not callable(original):
+            raise CSRGraphUnsupported("MUSA DPA4C radial basis has no native call method")
+        import types
+
+        wrapper = types.MethodType(self._radial_basis_direct_parameter_call, radial)
+        radial.call = wrapper
+        self._radial_basis_module = radial
+        self._radial_basis_original_call = original
+        self._radial_basis_call_wrapper = wrapper
 
     def _install_musa_mask_compat(self) -> None:
         """Avoid MUSA ternary masking and data-dependent guards during graph trace.
@@ -140,6 +216,32 @@ class DPA4CTrainingAdapter:
             "parameter_tensors": len(params),
             "same_parameters": True,
         }
+
+    @staticmethod
+    def _use_eager_hybrid_muon_orthogonalizer(optimizer: Any) -> str:
+        """Keep the native Muon update outside the MUSA Dynamo graph.
+
+        The installed HybridMuon implementation compiles its Gram
+        Newton-Schulz helper internally. On MUSA, Dynamo cannot lower its
+        ``torch.bmm`` path. Replacing only that call target with the same
+        native implementation leaves the optimizer algorithm and state
+        transitions intact while allowing the compiled model backward to feed
+        the original optimizer step.
+        """
+        getter = getattr(optimizer, "_get_gram_orthogonalizer", None)
+        if not callable(getter):
+            raise CSRGraphUnsupported(
+                "MUSA HybridMuon lacks the Gram orthogonalizer execution hook"
+            )
+        orthogonalizer = getter()
+        eager = getattr(orthogonalizer, "_orthogonalize_impl", None)
+        compiled = getattr(orthogonalizer, "_compiled_call", None)
+        if not callable(eager) or not callable(compiled):
+            raise CSRGraphUnsupported(
+                "MUSA HybridMuon Gram orthogonalizer has no verified eager/compiled pair"
+            )
+        orthogonalizer._compiled_call = eager
+        return "native_eager_gram_outside_compile"
 
     @classmethod
     def from_trainer(cls, trainer: Any, *, task_key: str, device: Any) -> "DPA4CTrainingAdapter":
@@ -257,7 +359,13 @@ class DPA4CTrainingAdapter:
             raw = raw["model"]
         if not isinstance(raw, dict):
             raise ValueError("checkpoint must contain a model state dict")
-        return raw
+        state = dict(raw)
+        state.pop("_extra_state", None)
+        prefix = "model.Default."
+        model_keys = tuple(state)
+        if model_keys and all(name.startswith(prefix) for name in model_keys):
+            state = {name[len(prefix) :]: value for name, value in state.items()}
+        return state
 
     def _normalize_bmm_operand(self, value: Any) -> Any:
         """Normalize zero strides that MUSA's BMM lowering cannot consume."""
@@ -311,6 +419,12 @@ class DPA4CTrainingAdapter:
         except AttributeError:
             original = None
             had_original = False
+        try:
+            alias_original = getattr(extern_kernels, "bmm_with_supported_strides")
+            alias_had_original = True
+        except AttributeError:
+            alias_original = None
+            alias_had_original = False
         bmm_impl = original if callable(original) else self.torch.bmm
 
         def compatible_extern_bmm(input: Any, mat2: Any, *, out: Any = None):
@@ -322,15 +436,34 @@ class DPA4CTrainingAdapter:
 
         try:
             extern_kernels.bmm = compatible_extern_bmm
+            extern_kernels.bmm_with_supported_strides = compatible_extern_bmm
         except (AttributeError, TypeError) as exc:
+            if had_original:
+                extern_kernels.bmm = original
+            else:
+                try:
+                    delattr(extern_kernels, "bmm")
+                except AttributeError:
+                    pass
             raise CSRGraphUnsupported("cannot install MUSA Inductor BMM stride adapter") from exc
         self._extern_bmm_namespace = extern_kernels
         self._extern_bmm_original = original
         self._extern_bmm_wrapper = compatible_extern_bmm
         self._extern_bmm_had_original = had_original
+        self._extern_bmm_alias_original = alias_original
+        self._extern_bmm_alias_had_original = alias_had_original
 
     def close(self) -> None:
         """Restore process-global Inductor hooks after the adapter's last backward."""
+        radial = self._radial_basis_module
+        wrapper = self._radial_basis_call_wrapper
+        if radial is not None and wrapper is not None:
+            if getattr(radial, "call", None) is wrapper:
+                radial.call = self._radial_basis_original_call
+            self._radial_basis_module = None
+            self._radial_basis_original_call = None
+            self._radial_basis_call_wrapper = None
+        self._topology_cache.clear()
         namespace = self._extern_bmm_namespace
         wrapper = self._extern_bmm_wrapper
         if namespace is not None and wrapper is not None:
@@ -340,11 +473,18 @@ class DPA4CTrainingAdapter:
                         namespace.bmm = self._extern_bmm_original
                     else:
                         delattr(namespace, "bmm")
+                if getattr(namespace, "bmm_with_supported_strides", None) is wrapper:
+                    if self._extern_bmm_alias_had_original:
+                        namespace.bmm_with_supported_strides = self._extern_bmm_alias_original
+                    else:
+                        delattr(namespace, "bmm_with_supported_strides")
             finally:
                 self._extern_bmm_namespace = None
                 self._extern_bmm_original = None
                 self._extern_bmm_wrapper = None
                 self._extern_bmm_had_original = False
+                self._extern_bmm_alias_original = None
+                self._extern_bmm_alias_had_original = False
 
     def parameters(self):
         return iter(self._trainable)
@@ -402,6 +542,7 @@ class DPA4CTrainingAdapter:
         batch: Any,
         atype: Any,
         edge_src: Any,
+        edge_frame: Any,
         col_idx: Any,
         mask: Any,
         row_ptr: Any,
@@ -420,6 +561,7 @@ class DPA4CTrainingAdapter:
             raise ValueError("FrameStore node or edge counts are inconsistent")
         if (
             edge_src.numel() != capacity
+            or edge_frame.shape != (capacity,)
             or col_idx.numel() != capacity
             or shift.shape != (capacity, 3)
             or mask.numel() != capacity
@@ -435,6 +577,12 @@ class DPA4CTrainingAdapter:
         )
         if expected_src.numel() != edges or not torch.equal(edge_src[:edges], expected_src):
             raise ValueError("FrameStore edge_src does not match the concatenated CSR")
+        expected_frame = edge_src[:edges] // int(batch.fields["atype"].shape[1])
+        if (
+            not torch.equal(edge_frame[:edges], expected_frame)
+            or (capacity > edges and bool(torch.any(edge_frame[edges:] != 0)))
+        ):
+            raise ValueError("FrameStore edge_frame does not match frame-major CSR rows")
         if edges and (
             bool(torch.any(col_idx[:edges] < 0))
             or bool(torch.any(col_idx[:edges] >= nodes))
@@ -473,6 +621,28 @@ class DPA4CTrainingAdapter:
             raise ValueError("FrameStore source row pointers do not match its order")
         if box is None and edges and bool(torch.any(shift[:edges] != 0)):
             raise ValueError("periodic CSR shifts require a cell")
+
+    def _musa_aot_compile_context(self):
+        if self.device.type != "musa":
+            return nullcontext()
+        try:
+            from torch._functorch import config as functorch_config
+        except ImportError as exc:
+            raise CSRGraphUnsupported(
+                "MUSA compiled lower requires the AOTAutograd donated-buffer compatibility hook"
+            ) from exc
+        if not callable(getattr(functorch_config, "patch", None)) or not hasattr(
+            functorch_config, "donated_buffer"
+        ):
+            raise CSRGraphUnsupported(
+                "MUSA compiled lower cannot disable AOTAutograd donated buffers"
+            )
+        return functorch_config.patch(donated_buffer=False)
+
+    def backward(self, loss: Any, *, retain_graph: bool = False) -> None:
+        """Run backward under the MUSA AOT buffer policy used by graph replay."""
+        with self._musa_aot_compile_context():
+            loss.backward(retain_graph=retain_graph)
 
     def _compiled_lower(self, inputs: Mapping[str, Any]):
         if self._compiled_graph_lower is not None:
@@ -576,7 +746,6 @@ class DPA4CTrainingAdapter:
         topologies: Any,
     ):
         torch = self.torch
-        compiled = self._compiled_lower(inputs)
         if topologies:
             from deepmd.dpmodel.utils.neighbor_graph import flatten_topologies
 
@@ -587,24 +756,29 @@ class DPA4CTrainingAdapter:
         spin = inputs["spin"]
         if spin is not None:
             spin = spin.detach().requires_grad_(True)
-        prediction = compiled(
-            atype,
-            n_node,
-            n_node,
-            edge_index,
-            edge_leaf,
-            mask,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            inputs["fparam"],
-            inputs["aparam"],
-            inputs["charge_spin"],
-            spin,
-            *topology_values,
-            *self._compiled_task_buffers(),
-        )
+        # The DeePMD helper creates the AOTAutograd wrapper lazily; the first
+        # execution may compile its forward/backward graph. Keep both wrapper
+        # construction and that first call inside the config override.
+        with self._musa_aot_compile_context():
+            compiled = self._compiled_lower(inputs)
+            prediction = compiled(
+                atype,
+                n_node,
+                n_node,
+                edge_index,
+                edge_leaf,
+                mask,
+                destination_order,
+                destination_row_ptr,
+                source_order,
+                source_row_ptr,
+                inputs["fparam"],
+                inputs["aparam"],
+                inputs["charge_spin"],
+                spin,
+                *topology_values,
+                *self._compiled_task_buffers(),
+            )
         if not isinstance(prediction, Mapping) or not {"energy", "force"}.issubset(prediction):
             raise CSRGraphUnsupported("compiled graph lower did not return energy and force")
         prediction = dict(prediction)
@@ -619,6 +793,7 @@ class DPA4CTrainingAdapter:
         inputs = self._flat_inputs(batch.fields, batch.n_node)
         coord, atype, n_node, box = (inputs[k] for k in ("coord", "atype", "n_node", "box"))
         edge_src = torch.as_tensor(batch.edge_src, device=self.device, dtype=torch.long)
+        edge_frame = torch.as_tensor(batch.edge_frame, device=self.device, dtype=torch.long)
         col_idx = torch.as_tensor(batch.col_idx, device=self.device, dtype=torch.long)
         shift = torch.as_tensor(batch.shift, device=self.device, dtype=coord.dtype).reshape(-1, 3)
         mask = torch.as_tensor(batch.edge_mask, device=self.device, dtype=torch.bool).reshape(-1)
@@ -641,6 +816,7 @@ class DPA4CTrainingAdapter:
                 batch,
                 atype,
                 edge_src,
+                edge_frame,
                 col_idx,
                 mask,
                 row_ptr,
@@ -655,10 +831,6 @@ class DPA4CTrainingAdapter:
         if box is None:
             image = torch.zeros_like(shift)
         else:
-            node_frame = torch.repeat_interleave(
-                torch.arange(n_node.numel(), device=self.device), n_node
-            )
-            edge_frame = node_frame[edge_src.clamp(0, max(atype.numel() - 1, 0))]
             image = torch.bmm(
                 shift.unsqueeze(1), box.index_select(0, edge_frame)
             ).squeeze(1)
@@ -670,11 +842,16 @@ class DPA4CTrainingAdapter:
         atomic_model = self.model.atomic_model
         pair_excl = getattr(atomic_model, "pair_excl", None)
         topology_builder = getattr(atomic_model, "build_topologies", None)
-        topologies = (
-            topology_builder(coord.detach(), n_node, box, atype=atype, pair_excl=pair_excl)
-            if callable(topology_builder)
-            else None
-        )
+        topology_entry = self._topology_cache.get(batch_key)
+        if topology_entry is not None and topology_entry[0] is batch:
+            topologies = topology_entry[1]
+        else:
+            topologies = (
+                topology_builder(coord.detach(), n_node, box, atype=atype, pair_excl=pair_excl)
+                if callable(topology_builder)
+                else None
+            )
+            self._topology_cache[batch_key] = (batch, topologies)
         optional = {
             "do_atomic_virial": False,
             "fparam": inputs["fparam"],

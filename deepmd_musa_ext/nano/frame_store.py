@@ -38,6 +38,7 @@ class FrameBatch:
     n_node: Any
     row_ptr: Any
     edge_src: Any
+    edge_frame: Any
     col_idx: Any
     shift: Any
     edge_mask: Any
@@ -63,14 +64,21 @@ def csr_from_rows(
     shift_rows: list[Sequence[int]] = []
     for i, row in enumerate(rows):
         values = [int(value) for value in row]
-        if any(value < 0 or value >= len(rows) or value == i for value in values):
-            raise ValueError("CSR neighbors must be valid non-self local atoms")
+        if any(value < 0 or value >= len(rows) for value in values):
+            raise ValueError("CSR neighbors must be valid local atoms")
         col_idx.extend(values)
         if shifts is None:
+            if any(value == i for value in values):
+                raise ValueError("zero-shift self edges are invalid")
             shift_rows.extend([(0, 0, 0)] * len(values))
         else:
             if len(shifts[i]) != len(values):
                 raise ValueError("one image shift is required per neighbor")
+            if any(
+                value == i and tuple(map(int, image)) == (0, 0, 0)
+                for value, image in zip(values, shifts[i])
+            ):
+                raise ValueError("zero-shift self edges are invalid")
             shift_rows.extend(shifts[i])
         row_ptr.append(len(col_idx))
     row_array = np.asarray(row_ptr, dtype=np.int64)
@@ -89,11 +97,13 @@ def csr_from_rows(
 
 
 def build_periodic_csr(coord: Any, cell: Any, rcut: float) -> CSRFrame:
-    """Build a small-system periodic CSR on the host before device execution.
+    """Build a small-system periodic CSR including every image in the cutoff.
 
     This reference builder is intended for the Stage 2 prototype and small
-    fixed-cell batches. Production neighbor providers can supply the same
-    ``CSRFrame`` contract using their own offline builder.
+    fixed-cell batches. Nonzero periodic images of the same atom are included
+    when they are inside the cutoff; only the central atom is excluded.
+    Production neighbor providers can supply the same ``CSRFrame`` contract
+    using their own offline builder.
     """
     xyz = np.asarray(coord, dtype=np.float64).reshape(-1, 3)
     box = np.asarray(cell, dtype=np.float64).reshape(3, 3)
@@ -103,27 +113,32 @@ def build_periodic_csr(coord: Any, cell: Any, rcut: float) -> CSRFrame:
         raise ValueError("rcut must be finite and positive")
     if abs(np.linalg.det(box)) < 1e-12:
         raise ValueError("cell must be nonsingular")
-    fractional = xyz @ np.linalg.inv(box)
+    inverse = np.linalg.inv(box)
+    fractional = xyz @ inverse
     rows: list[list[int]] = []
     shifts: list[list[tuple[int, int, int]]] = []
     cutoff2 = float(rcut) ** 2
-    neighbors = tuple(product((-1, 0, 1), repeat=3))
+    offset_bounds = np.ceil(rcut * np.linalg.norm(inverse, axis=0) + 0.5).astype(int)
+    offsets = tuple(
+        product(*(range(-int(bound), int(bound) + 1) for bound in offset_bounds))
+    )
     for i in range(len(xyz)):
         delta = fractional - fractional[i]
         base = -np.rint(delta).astype(np.int32)
-        best_shift = base.copy()
-        best = (delta + best_shift) @ box
-        best_norm = np.einsum("ij,ij->i", best, best)
-        for offset in neighbors:
+        row_neighbors: list[int] = []
+        row_shifts: list[tuple[int, int, int]] = []
+        for offset in offsets:
             candidate_shift = base + np.asarray(offset, dtype=np.int32)
             candidate = (delta + candidate_shift) @ box
             norm = np.einsum("ij,ij->i", candidate, candidate)
-            take = norm < best_norm
-            best_norm[take] = norm[take]
-            best_shift[take] = candidate_shift[take]
-        selected = np.flatnonzero((best_norm < cutoff2) & (np.arange(len(xyz)) != i))
-        rows.append(selected.tolist())
-        shifts.append([tuple(int(x) for x in best_shift[j]) for j in selected])
+            for j in np.flatnonzero(norm < cutoff2):
+                image = tuple(int(x) for x in candidate_shift[j])
+                if j == i and image == (0, 0, 0):
+                    continue
+                row_neighbors.append(int(j))
+                row_shifts.append(image)
+        rows.append(row_neighbors)
+        shifts.append(row_shifts)
     return csr_from_rows(rows, shifts)
 
 
@@ -175,9 +190,13 @@ class FrameStore:
                 int(col_idx.min()) < 0 or int(col_idx.max()) >= self.natoms
             ):
                 raise ValueError("CSR column outside local atom range")
+            host_shift = self._host_array(frame.shift).reshape(-1, 3)
             for atom, (begin, end) in enumerate(zip(row_ptr[:-1], row_ptr[1:])):
-                if np.any(col_idx[int(begin) : int(end)] == atom):
-                    raise ValueError("CSR must not contain self edges")
+                start, stop = int(begin), int(end)
+                row_cols = col_idx[start:stop]
+                row_shift = host_shift[start:stop]
+                if np.any((row_cols == atom) & np.all(row_shift == 0, axis=1)):
+                    raise ValueError("CSR must not contain zero-shift self edges")
             if frame.source_order is None or frame.source_row_ptr is None:
                 host_cols = self._host_array(frame.col_idx)
                 source_order = np.argsort(host_cols, kind="stable").astype(np.int64)
@@ -253,6 +272,7 @@ class FrameStore:
             row_parts = []
             cols = []
             shifts = []
+            edge_frames = []
             source_orders = []
             source_counts = []
             edge_offset = 0
@@ -261,6 +281,12 @@ class FrameStore:
                 row_parts.append(frame.row_ptr[:-1] + edge_offset)
                 cols.append(frame.col_idx + frame_index * self.natoms)
                 shifts.append(frame.shift)
+                edge_frames.append(
+                    torch.full(
+                        (len(frame.col_idx),), frame_index,
+                        dtype=torch.int64, device=self.device,
+                    )
+                )
                 source_orders.append(frame.source_order + edge_offset)
                 source_counts.append(frame.source_row_ptr[1:] - frame.source_row_ptr[:-1])
                 edge_offset += len(frame.col_idx)
@@ -268,6 +294,11 @@ class FrameStore:
             src = torch.repeat_interleave(
                 torch.arange(len(row_ptr) - 1, dtype=torch.int64, device=self.device),
                 row_ptr[1:] - row_ptr[:-1],
+            )
+            edge_frame = (
+                torch.cat(edge_frames)
+                if edge_frames
+                else torch.empty(0, dtype=torch.int64, device=self.device)
             )
             col_idx = torch.cat(cols) if cols else torch.empty(0, dtype=torch.int32, device=self.device)
             shift = torch.cat(shifts) if shifts else torch.empty((0, 3), dtype=torch.int32, device=self.device)
@@ -285,6 +316,7 @@ class FrameStore:
             row_parts = []
             cols = []
             shifts = []
+            edge_frames = []
             source_orders = []
             source_counts = []
             edge_offset = 0
@@ -293,11 +325,19 @@ class FrameStore:
                 row_parts.append(frame.row_ptr[:-1] + edge_offset)
                 cols.append(frame.col_idx + frame_index * self.natoms)
                 shifts.append(frame.shift)
+                edge_frames.append(
+                    np.full(len(frame.col_idx), frame_index, dtype=np.int64)
+                )
                 source_orders.append(frame.source_order + edge_offset)
                 source_counts.append(np.diff(frame.source_row_ptr))
                 edge_offset += len(frame.col_idx)
             row_ptr = np.concatenate((*row_parts, np.asarray([edge_offset], dtype=np.int64)))
             src = np.repeat(np.arange(len(row_ptr) - 1, dtype=np.int64), np.diff(row_ptr))
+            edge_frame = (
+                np.concatenate(edge_frames)
+                if edge_frames
+                else np.empty(0, dtype=np.int64)
+            )
             col_idx = np.concatenate(cols) if cols else np.empty(0, dtype=np.int32)
             shift = np.concatenate(shifts) if shifts else np.empty((0, 3), dtype=np.int32)
             n_node = np.full((len(ids),), self.natoms, dtype=np.int32)
@@ -324,6 +364,12 @@ class FrameStore:
         pad = capacity - edge_count
         if pad:
             src = self._concat(src, zeros_src(pad))
+            edge_frame = self._concat(
+                edge_frame,
+                torch.zeros(pad, dtype=torch.int64, device=self.device)
+                if self._torch is not None
+                else np.zeros(pad, dtype=np.int64),
+            )
             col_idx = self._concat(col_idx, zeros_col(pad))
             shift = self._concat(shift, zeros_shift(pad))
         edge_mask = self._concat(mask(edge_count), self._false_mask(pad))
@@ -355,7 +401,7 @@ class FrameStore:
                 (np.zeros(1, dtype=np.int64), np.cumsum(source_node_counts, dtype=np.int64))
             ).astype(np.int64)
         return FrameBatch(
-            fields, ids_out, n_node, row_ptr, src, col_idx, shift, edge_mask,
+            fields, ids_out, n_node, row_ptr, src, edge_frame, col_idx, shift, edge_mask,
             edge_count, capacity, destination_order, destination_row_ptr,
             source_order, source_row_ptr, total_nodes,
         )
