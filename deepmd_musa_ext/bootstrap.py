@@ -8,6 +8,12 @@ def _factory():
     return MusaDevice()
 
 
+def _engine():
+    from .nano.provider import NanoTrainingEngine
+
+    return NanoTrainingEngine()
+
+
 def _register() -> None:
     try:
         from deepmd.pt_expt.accelerator import register_provider
@@ -21,6 +27,13 @@ def _register() -> None:
         _factory,
         api_version=1,
         capabilities=("stream", "event", "memory_info", "workspace"),
+    )
+    register_provider(
+        "training_engine",
+        "fast_nano",
+        _engine,
+        api_version=1,
+        capabilities=("device_adam", "native_checkpoint"),
     )
 
 

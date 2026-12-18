@@ -8,6 +8,13 @@ The loader registers the device only. Install optional compiler, graph and
 operator providers as separate distributions with their own entry point names.
 The runtime never changes an optimizer, precision, training batch or model.
 
+The optional `fast_nano` training engine is registered lazily through the same
+host SPI. It remains an explicit opt-in (`training.execution_engine`), accepts
+the validated single-frame DPA4C Nano path, and requires its separately
+installed MP31 runtime assets. The engine wheel contains Python source only;
+it does not bundle MUSA kernels or runtime binaries. Unsupported trainer,
+optimizer, batch or runtime combinations fail during provider preflight.
+
 ## Use and validation
 
 Build with `python -m pip wheel . --no-deps -w dist`. Install the wheel in a
