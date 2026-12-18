@@ -54,6 +54,17 @@ def current_stream(device: Any) -> Any:
     return _torch().musa.current_stream(device)
 
 
+def is_current_stream_capturing() -> bool | None:
+    """Return the active stream capture state, or None when the runtime cannot tell."""
+    query = getattr(_torch().musa, "is_current_stream_capturing", None)
+    if query is None:
+        return None
+    try:
+        return bool(query())
+    except NotImplementedError:
+        return None
+
+
 def new_stream(device: Any) -> Any:
     return _torch().musa.Stream(device=device)
 
