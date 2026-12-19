@@ -1,17 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Register the factory only. Coexist with older hosts that lack the provider SPI."""
+"""Entry-point factory for the real ``deepmd.pt_expt`` training-engine SPI.
+
+Importing this module never imports torch or the MUSA runtime, and it is
+inert when the optional host predates the engine SPI.
+"""
 
 
-def _factory():
-    from .device import MusaDevice
+def fast_nano_factory():
+    from .nano.spi_engine import FastNanoEngine
 
-    return MusaDevice()
-
-
-def _engine():
-    from .nano.provider import NanoTrainingEngine
-
-    return NanoTrainingEngine()
+    return FastNanoEngine()
 
 
 def _register() -> None:
@@ -22,25 +20,10 @@ def _register() -> None:
             raise
         return
     try:
-        from deepmd.pt_expt.accelerator import register_provider
-    except ModuleNotFoundError as exc:
-        if exc.name != "deepmd.pt_expt.accelerator":
-            raise
+        from deepmd.pt_expt.accelerator import register_engine
+    except ImportError:
         return
-    register_provider(
-        "device",
-        "musa",
-        _factory,
-        api_version=1,
-        capabilities=("stream", "event", "memory_info", "workspace"),
-    )
-    register_provider(
-        "training_engine",
-        "fast_nano",
-        _engine,
-        api_version=1,
-        capabilities=("device_adam", "native_checkpoint"),
-    )
+    register_engine("fast_nano", fast_nano_factory, api_version=1)
 
 
 _register()

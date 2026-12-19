@@ -30,22 +30,19 @@ class RuntimeTests(unittest.TestCase):
     def test_deferred(self):
         subprocess.run(
             [sys.executable, "-S", "-c", """
-import sys, types
+import sys
 from types import ModuleType
 calls = []
 for name in ['deepmd', 'deepmd.pt_expt', 'deepmd.pt_expt.utils', 'deepmd.pt_expt.accelerator']:
     sys.modules[name] = ModuleType(name)
-sys.modules[name].register_provider = lambda *args, **kwargs: calls.append((args, kwargs))
+sys.modules[name].register_engine = lambda *args, **kwargs: calls.append((args, kwargs))
 import deepmd_musa_ext.bootstrap
-assert len(calls)==2
-providers = {call[0][0]: call for call in calls}
-assert providers['device'][0][1] == 'musa'
-assert providers['training_engine'][0][1] == 'fast_nano'
-assert all(call[1]['api_version']==1 for call in calls)
-assert hasattr(providers['device'][0][2](), 'resolve_device')
-engine = providers['training_engine'][0][2]()
-assert engine.__class__.__name__ == 'NanoTrainingEngine'
-assert 'deepmd_musa_ext.nano.engine' not in sys.modules
+assert len(calls) == 1
+(name, factory), kwargs = calls[0]
+assert name == 'fast_nano'
+assert callable(factory)
+assert kwargs['api_version'] == 1
+assert 'deepmd_musa_ext.nano.spi_engine' not in sys.modules
 assert not {'torch', 'torch_musa', 'triton'}.intersection(sys.modules)
 """],
             check=True,

@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "deepmd-musa-ext"
 version = "0.1.0"
-description = "Opt-in MUSA device provider and process-local workspace budget for DeePMD"
+description = "Opt-in MUSA training engine and process-local workspace for DeePMD"
 requires-python = ">=3.10"
 license = "LGPL-3.0-or-later"
 dependencies = ["numpy>=1.23"]
 
-[project.entry-points."deepmd.pt_expt"]
-musa = "deepmd_musa_ext.bootstrap"
+[project.entry-points."deepmd.pt_expt.training_engine"]
+fast_nano = "deepmd_musa_ext.bootstrap:fast_nano_factory"
 
 [project.scripts]
 dpa-musa-freeze = "deepmd_musa_ext.export.aoti:main"
