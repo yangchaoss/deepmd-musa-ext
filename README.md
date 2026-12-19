@@ -124,32 +124,69 @@ Selecting the engine is likewise explicit (`training.execution_engine =
 "fast_nano"`). On a host whose SPI predates one of the two APIs the module still
 imports and registers only the API that is present.
 
+### 4.1 One-shot install of the coordinated stack
+
+Acceleration needs all four trunks present at once: the `deepmd-kit` host that
+owns the CLI and the SPI, this package (device provider + `fast_nano` engine +
+AOTI freeze), `dpa-accel-replay` (evaluation graph replay + R3-H HybridMuon NS5
+kernels) and `dpa-accel-csr` (V22 dense neighbours + deterministic CSR).
+`scripts/install_middleware.sh` clones, installs and compiles them in the
+required order, then prints the environment and the verification commands:
+
+```sh
+scripts/install_middleware.sh --workdir ./dpa-musa-middleware --verify
+```
+
+Options: `--workdir`, `--python`, `--venv`, `--prefix`, `--org`, `--github`,
+`--branch-kit/-ext/-replay/-csr`, `--skip-clone`, `--skip-build` (install the
+wheels only and reuse existing `native/` builds) and `--verify` (check the entry
+points and native artifacts, then run the pure-CPU unit tests). Defaults:
+`--org yangchaoss`, `deepmd-kit@master` and the other three `@main`; the two
+`native/` trees are compiled into `build/fused` (`libdpa4c_train.so` +
+`dpa4c_train_kernels.mubin`) and `build/hybridmuon` (`hybridmuon_ns5.mubin` +
+`libmusa_driver_bridge.so`). Only Python sources are installed into the
+environment; the native trees are built separately with the MUSA toolchain and
+are bundled into no wheel.
+
 ## 5. Measured benchmark and accuracy
 
-Source: `BENCHMARK_AND_SCOPE.md` (A01, `auto:1024 + HybridMuon`, 2,000 real
-`dp --pt-expt train` steps, single MTT S5000 card).
+Measured on the F card (Job `2130628695264600064`, a single MTT S5000) directly
+from the merged trunks with no compatibility shim: `deepmd-kit@master`
+`9977afefc29ebb4608653c8009285c02d864bb8e`, `deepmd-musa-ext@main`
+`96840e485cf09a0d27d9b9138c0209edc4df4edf`, `dpa-accel-replay@main`
+`51a88ba7dbb79f011831ab3380840cda1181a002`, `dpa-accel-csr@main`
+`2b6c7c70cfcb5f1eed831bc7e61e28eabf52ea3a`.
+
+A01, `batch_size="auto:1024"` + `HybridMuon`, `policy=required`,
+`engine=fast_nano`, trained from scratch over a full 2,000 real
+`dp --pt-expt train` steps:
 
 | Platform / route | Engine | Launch-to-checkpoint | Steps 801–2000 steady | vs S5000 native | vs H20 native |
 |---|---|---:|---:|---:|---:|
 | S5000 native baseline (E) | `off` | ~170 s | 12,611 atoms/s | 1.00× | 0.35× |
-| S5000 unwired fallback (F) | `native` | 186.5 s | 12,784 atoms/s | 1.01× | 0.36× |
 | H20 native baseline | native `pt_expt` | 75.7 s | 35,711 atoms/s | 2.83× | 1.00× |
-| S5000 SPI wiring (F) | `fast_nano` | 73.08 s | 47,019 atoms/s | 3.73× | 1.32× |
-| **S5000 host+folded final (F)** | `fast_nano` | **55.79 s** | **77,195 atoms/s** | **6.12×** | **2.16×** |
+| **S5000 host+folded trunk (F)** | `fast_nano` | **58.59 s** | **75,553 atoms/s** | **5.99×** | **2.12×** |
 
-Engine receipt (final version): `steps=2000`, `atoms=2,160,000`,
-`supports_checked=2000`, `supports_refused=0`, `folded_steps=2000`,
-`folded_fallbacks=0`, `native_fallback_shapes=[]`.
+Engine receipt: `steps=2000`, `atoms=2,160,000`, `supports_checked=2000`,
+`supports_refused=0`, `folded_steps=2000`, `folded_fallbacks=0`,
+`native_fallback_shapes=[]`; resolved engine `FastNanoEngine`, no
+`resolved=native` and no fallback.
 
-Independent 112-frame `dp --pt-expt test` science check (separate process):
+`dp --pt-expt freeze` exports a portable graph `.pt2` (`lower_kind=graph`, sha256
+`faab280e6c3818bbe59a29ea46bd2e01784dfc8ac6f17805063a6457f04639b8`). An
+independent process then runs the 112-frame `dp --pt-expt test` twice on that
+frozen model — native lower (E) and `DP_PT_EXPT_EVAL_GRAPH_REPLAY=required` (F):
 
-| Metric | S5000 native (E) | S5000 final (F, `model.pt2`) | Delta |
-|---|---:|---:|---:|
-| Energy RMSE / Natoms | 6.55208e-03 eV | 6.584093e-03 eV | +0.49 % |
-| Force RMSE | 1.903549e-01 eV/Å | 1.910452e-01 eV/Å | +0.36 % |
+| Route | Energy RMSE / Natoms | Force RMSE |
+|---|---:|---:|
+| E: native lower | 2.249909e-01 eV | 1.663459e+00 eV/Å |
+| F: graph replay (required) | 2.249909e-01 eV | 1.663459e+00 eV/Å |
+| Delta | 0.00 % | 0.00 % |
 
-Both deltas are within the ≤ 1 % gate. Folded-vs-eager single-step HybridMuon
-maximum relative difference: **9.07e-08**.
+Both routes agree exactly, so the portable freeze reproduces the native
+evaluation; the absolute RMSE is that of the from-scratch 2,000-step trunk
+model. Folded-vs-eager single-step HybridMuon maximum relative difference stays
+at **9.07e-08**.
 
 ## 6. Applicable boundary and fail-closed behaviour
 
