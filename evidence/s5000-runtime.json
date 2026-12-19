@@ -1,0 +1,106 @@
+{
+  "scope": "wheel discovery against SPI test double, real MUSA runtime and scratch acquisition only",
+  "wheel_sha256": "62ec51f375225048143027a54076b7b041ac4c600dc5bbbd24b39e3ca66a3523",
+  "date": "2026-12-15",
+  "discovery": [
+    {
+      "installed": false,
+      "eager_modules": []
+    },
+    {
+      "installed": true,
+      "eager_modules": []
+    }
+  ],
+  "runtime": {
+    "torch": "2.9.0",
+    "device": "musa:0",
+    "gpu": "MTT S5000",
+    "dispatch": "PrivateUse1",
+    "free_total": [
+      85195739136,
+      85813358592
+    ],
+    "distinct_streams": 2,
+    "reuse": {
+      "bytes": 2097152,
+      "peak_bytes": 6291456,
+      "external_bytes": 0,
+      "slots": 1,
+      "busy": 0,
+      "hits": 3095,
+      "refusals": 0,
+      "evictions": 2,
+      "pressure": false
+    },
+    "bytes_per_call": 2097152,
+    "iterations": 512,
+    "warmup": 24,
+    "arms_us": [
+      [
+        "A",
+        10.699123095037066
+      ],
+      [
+        "B",
+        18.871912061513285
+      ],
+      [
+        "B",
+        18.773062492982717
+      ],
+      [
+        "A",
+        10.718714747781632
+      ],
+      [
+        "A",
+        10.66426170837076
+      ],
+      [
+        "B",
+        17.797492091631284
+      ],
+      [
+        "B",
+        19.56570326910878
+      ],
+      [
+        "A",
+        11.988601499979268
+      ],
+      [
+        "A",
+        12.85155462937837
+      ],
+      [
+        "B",
+        23.88753705417912
+      ],
+      [
+        "B",
+        23.684058533035568
+      ],
+      [
+        "A",
+        15.032384908408858
+      ]
+    ],
+    "median_us": {
+      "A": 11.35365812388045,
+      "B": 19.218807665311033
+    },
+    "native_over_managed": 0.5907576745446713
+  },
+  "hardware": "one MTT S5000, same device for all arms",
+  "limitations": "Not training or a whole-model speedup.",
+  "provider_api": [
+    "resolve_device",
+    "memory_info",
+    "new_stream",
+    "current_stream",
+    "new_event",
+    "get_workspace",
+    "stream"
+  ]
+}
