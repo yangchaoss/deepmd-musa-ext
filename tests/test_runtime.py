@@ -32,6 +32,24 @@ class RuntimeTests(unittest.TestCase):
     def test_deferred(self):
         subprocess.run(
             [sys.executable, "-S", "-c", """
+import sys, types
+from types import ModuleType
+calls = []
+for name in ['deepmd', 'deepmd.pt_expt', 'deepmd.pt_expt.utils', 'deepmd.pt_expt.accelerator']:
+    sys.modules[name] = ModuleType(name)
+sys.modules[name].register_provider = lambda *args, **kwargs: calls.append((args, kwargs))
+import deepmd_musa_ext.bootstrap
+assert len(calls)==1 and calls[0][0][:2] == ('device','musa')
+assert calls[0][1]['api_version']==1
+assert hasattr(calls[0][0][2](), 'resolve_device')
+assert not {'torch', 'torch_musa', 'triton'}.intersection(sys.modules)
+"""],
+            check=True,
+        )
+
+    def test_deferred_engine(self):
+        subprocess.run(
+            [sys.executable, "-S", "-c", """
 import sys
 from types import ModuleType
 calls = []

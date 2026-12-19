@@ -1,155 +1,206 @@
 # deepmd-musa-ext
 
-This wheel provides the MUSA device factory for DeePMD pt_expt SPI v1. The
-host implements `deepmd.pt_expt.accelerator.register_provider`. On older hosts
-without this module the entry point returns without registering anything.
-Missing transitive dependencies and registration errors are propagated.
-The loader registers the device only. Install optional compiler, graph and
-operator providers as separate distributions with their own entry point names.
-The runtime never changes an optimizer, precision, training batch or model.
+Opt-in MUSA middleware for the DeePMD-kit `pt_expt` (PyTorch Export) route:
+a `fast_nano` training-engine SPI provider, a rank-local MUSA device/workspace
+provider, and a portable AOTI freeze front end. The wheel is Python source only;
+it bundles no MUSA binaries and never changes an optimizer, precision, training
+batch, loss or model on its own.
 
-The optional `fast_nano` training engine is registered lazily through the same
-host SPI. It remains an explicit opt-in (`training.execution_engine`), accepts
-the validated single-frame DPA4C Nano path, and requires its separately
-installed MP31 runtime assets. The engine wheel contains Python source only;
-it does not bundle MUSA kernels or runtime binaries. Unsupported trainer,
-optimizer, batch or runtime combinations fail during provider preflight.
+## 1. Environment
 
-## Stage 2 frame pool prototype
+| Item | Value |
+|---|---|
+| GPU | MTT S5000 (single card per rank) |
+| Platform | MUSA; `torch_musa`; PyTorch 2.9.0 |
+| Host | DeePMD-kit `pt_expt` (integrated and measured at upstream `9314b9f8`) |
+| CLI | `dp --pt-expt train` / `dp --pt-expt freeze` / `dp --pt-expt test` |
+| Python | >= 3.10 |
+| Runtime deps | `numpy>=1.23` only |
 
-`deepmd_musa_ext.nano.frame_store.FrameStore` keeps fixed-size frame fields and
-offline CSR on the selected device. `assemble(frame_ids)` concatenates frame
-rows and rebases local columns, materializes the source atom per edge, and pads
-only E-axis arrays to a multiple of 1,024. The valid mask excludes padding;
-`n_node` remains one real node count per frame. `auto1024_batch_size(108)` gives
-10 frames and `auto1024_batch_size(72)` gives 15 frames, both 1,080 atoms.
+The Python package imports on a CPU-only host: no torch, torch_musa or triton
+module is imported at package or entry-point import time.
 
-`deepmd_musa_ext.nano.deepmd_csr_adapter.DPA4CTrainingAdapter` connects the
-FrameStore batch to the actual pt_expt model's `forward_common_lower_graph`
-and its native `EnergyLoss`. The comparison path uses the same model's
-`forward_ragged`; CSR edge order is `[neighbor, center]`, only E-axis padding
-is masked, both destination/source CSR views are prebuilt, and per-frame
-`n_node` values are unchanged. `from_config` uses DeePMD's compiled graph
-training lower by default (`compile_graph: true`); the same lower carries the
-force-loss double backward and uses the prebuilt CSR tensors. Set
-`compile_graph: false` only for an explicit eager diagnostic. A host without
-the required graph API or graph compile helper fails closed.
+## 2. Optimization principle
 
-On MUSA, the first compiled lower installs a narrow Inductor `extern_kernels.bmm`
-shim that repairs zero strides on singleton axes with a no-copy metadata view
-and materializes true expanded broadcasts. Keep the adapter alive through
-`loss.backward()` and call `adapter.close()` after the final backward to restore
-the process-global hook.
+The host CLI owns training, but delegates the per-step training math and the
+device services through the `deepmd.pt_expt.accelerator` SPI v1. `deepmd-musa-ext`
+registers into that SPI and routes the validated DPA4C-Nano `auto:1024` step
+through a multi-frame fused C++ core, folds the HybridMuon Muon stage into a
+single R3-H launch, and bounds MUSA memory with an explicit workspace guard.
+Everything else is refused or falls back to the untouched native path.
 
-The adapter requires all 17 trainable parameters, maps the complete `(119, 8)`
-table to `T`, and checks that the native `HybridMuonOptimizer` owns those same
-17 parameter objects. It passes `adam_patterns` only when the installed
-constructor exposes that option; otherwise it uses the optimizer's native
-parameter-name routing. The benchmark compares all 17 `param.grad` tensors,
-requires maximum absolute error below `1e-5`, and probes a real HybridMuon step
-before timing forward/backward/update. It reports both the R1-E Adam reference
-(7,900 atoms/s) and HybridMuon reference (12,611 atoms/s). The separate
-reference pair potential remains a CPU contract fixture, not a DPA descriptor.
-A diagnostic-only run may set `optimizer` to `null` and pass
-`--allow-missing-hybrid-muon`; it records the optimizer gate as unavailable and
-cannot pass the target gate.
-
-To run on an S5000, first pack 10×108 and 15×72 frames from DeePMD systems,
-using the model cutoff:
-
-```sh
-python benchmarks/export_stage2_inputs.py --system "$A01_SYSTEM_108" --natoms 108 --frames 10 --cutoff "$DPA4C_RCUT" --output stage2-108.npz
-python benchmarks/export_stage2_inputs.py --system "$A01_SYSTEM_72" --natoms 72 --frames 15 --cutoff "$DPA4C_RCUT" --output stage2-72.npz
-python benchmarks/stage2_auto1024.py --adapter deepmd_musa_ext.nano.deepmd_csr_adapter:dpa4c_adapter_factory --adapter-config "$A01_ADAPTER_CONFIG" --input-108 stage2-108.npz --input-72 stage2-72.npz --output stage2-auto1024.json
+```
+  dp --pt-expt train | freeze | test
+                │
+                ▼
+  deepmd.pt_expt.accelerator  ── SPI v1 ─────────────────────────────┐
+    register_engine(...)        group "deepmd.pt_expt.training_engine"│
+    register_provider("device") group "deepmd.pt_expt"                │
+                │                                                    │
+                ▼                                                    │
+  deepmd_musa_ext.bootstrap                                          │
+    fast_nano_factory  ──► deepmd_musa_ext.nano.spi_engine            │
+                            FastNanoEngine                            │
+                               │  admit / refuse (fail-closed gate)  │
+                               ▼                                     │
+    Stage2 multi-frame fused C++ core                                │
+      native/dpa4c_train_engine.cpp + native/dpa4c_train_kernels.mu  │
+      (auto:1024 frame pool: nano/frame_store.py,                    │
+       nano/deepmd_csr_adapter.py)                                   │
+                               │                                     │
+                               ├─► R3-H C++ HybridMuon NS5 orthogonalizer
+                               │     (nano/native_hybridmuon_ns5.py)
+                               │                                     │
+    device provider  ──► deepmd_musa_ext.device (MusaDevice)         │
+      + MUSA workspace guard: deepmd_musa_ext.runtime.workspace       │
+                               │                                     │
+    dpa-musa-freeze ──► deepmd_musa_ext.export.aoti (AOTI freeze) ◄───┘
 ```
 
-The JSON config contains the DeePMD ``model``, native ``loss`` arguments, and
-``optimizer`` config; it may carry a model checkpoint separately. Keep the
-full periodic-table ``type_map`` when the run requires the 119-row element
-table. On DeePMD hosts without ``model_preset``, provide the expanded model
-sections from the same released preset. The result
-includes same-device native throughput, CSR throughput, both R1-E reference
-rates, output/loss deltas, per-parameter 17-gradient precision, and HybridMuon
-step/parameter ownership. The 5x target is a hardware gate, not assumed passed
-by the CPU fixture. `--edge-bucket-mode exact` disables E padding for targeted
-gradient diagnosis while leaving `n_node` and the loss denominator unchanged.
-Normal padded buckets stay 1024-aligned; an unaligned explicit capacity is
-accepted only when it equals the valid edge count.
-For loss-component checks, `--loss-component energy` or `force` selects one
-native `EnergyLoss` term; use `--backward-only` to skip the optimizer-step
-probe. The default `combined` setting keeps the full training objective.
+## 3. Optimization content
 
-## Use and validation
+1. **SPI v1 fail-closed training engine.** `FastNanoEngine` (`nano/spi_engine.py`)
+   implements `supports(request)` and `train_step(request)`. `supports` runs a
+   pure-Python admission gate and never raises: a non-Nano request is refused
+   before any device state changes (`supports_refused`), and each refusal reason
+   is counted in the engine receipt.
+2. **`auto:1024` frame pool.** `nano/frame_store.py` holds fixed-size frame
+   fields with offline CSR; `nano/deepmd_csr_adapter.py` binds the pool to the
+   real `forward_common_lower_graph` and native `EnergyLoss`. `assemble()` pads
+   only E-axis arrays to a 1,024 multiple; `n_node` stays one real node count
+   per frame, and the valid mask excludes padding.
+3. **Folded HybridMuon.** `nano/native_hybridmuon_ns5.py` folds the Muon stage
+   (Nesterov momentum, Magma damping, weight decay and the Gram / Newton-Schulz
+   update) of a validated HybridMuon step into one R3-H `apply_step` launch; the
+   Adam stage remains eager. Out-of-range matrices, non-single-block batches,
+   per-parameter Adam clocks or a non-default `lr_adjust` fall back to the
+   untouched eager implementation with the orthogonalizer hook still installed.
+4. **Host-overhead de-duplication.** Per-step static work is computed once and
+   reused while the signature is unchanged: `_check` (request validation),
+   `build_bundle`/`_build_bundle` (fused argument bundles), `_buffers` (descriptor
+   `mean`/`stddev`/`out_bias`) and `_type_count` (per-type bias table).
+5. **MUSA runtime + graph-capture workspace guard.** `device.py` exposes
+   `bind_device`, memory/stream/event services and the process-local
+   `WorkspaceManager` (`runtime/workspace.py`). The manager refuses both cached
+   and new scratch loans while the active stream is capturing the graph, and also
+   refuses when the runtime cannot report the capture state.
+6. **Portable AOTI freeze.** `export/aoti.py` provides `dpa-musa-freeze`, which
+   loads validated MUSA scratch/BMM export adapters by module name, checks their
+   sha256 digests against the importable modules before execution, and then runs
+   the native `dp --pt-expt freeze` route.
 
-Build with `python -m pip wheel . --no-deps -w dist`. Install the wheel in a
-version-compatible PyTorch and torch_musa environment. The host must request
-`DP_DEVICE_PROVIDER=musa` explicitly (leave `DEVICE` unset or set it to `musa`). The plugin imports the accelerator runtime only when
-a device service is called. It checks the PrivateUse1 device mapping and
-validates LOCAL_RANK before binding.
+## 4. Install and CLI usage
 
-Run `python -B -m unittest discover -v -s tests` from the source checkout.
-The scratch manager refuses both cached and new loans whenever the active
-stream is capturing, and also refuses when the runtime cannot answer the
-capture query. Run `python tests/probe_capture_workspace.py` on an idle S5000
-to verify hot-cache and cold-allocation refusal inside a real graph capture,
-followed by two valid native graph replays.
-For the hardware test, first run `python tests/probe_musa.py --absent` in an
-environment without the wheel. Then install the wheel in an isolated copy or
-unzip it into an empty directory placed first on PYTHONPATH and run
-`python tests/probe_musa.py`. The probe loads the actual wheel entry point
-against a recording registry, then runs the real device service. It does not
-claim to initialize a full DeePMD model. The recording registry does not
-replace the real integration test in the host repository.
+Build the wheel from the source checkout:
 
-## MUSA AOTI export
+```sh
+python -m pip wheel . --no-deps -w dist
+```
 
-`dpa-musa-freeze CHECKPOINT OUTPUT` invokes the native `dp --pt-expt freeze`
-route after initializing the MUSA runtime. It loads the validated scratch and
-BMM compatibility adapters by their Python module names, checks their
-digests, and requires a clean export process with the validated torch 2.9.0 /
-Triton 3.6.0 ABI. Make the image-provided adapter modules importable on
-`PYTHONPATH`; the wheel does not contain those modules or vendor binaries.
-The adapters are export-process-only and must not be loaded by inference.
+Install the wheel into a version-compatible PyTorch + torch_musa environment
+(the wheel declares only `numpy>=1.23`; torch/torch_musa come from the image):
 
-## Shared memory budget
+```sh
+python -m pip install --no-deps dist/deepmd_musa_ext-0.1.0-py3-none-any.whl
+```
 
-Host code can use `svc = resolve_provider("device", "musa")` from the
-host SPI and call `svc.get_workspace(device, **limits)` without importing a
-vendor module. Use `with svc.stream(svc.new_stream(device)):` for auxiliary
-work and record events before returning ownership to the main stream.
+Entry points installed by the wheel:
 
-Use `get_workspace(device, budget_bytes=..., reserve_bytes=...)` once per
-process and rank before the first consumer. Later consumers use
-`get_workspace(device)` and cannot silently replace these settings.
-The default cap is one eighth of the device total with 1 GiB driver-free
-headroom. Lower free memory triggers eviction of idle scratch and refusal of
-new allocations. Resume uses up to 64 MiB of hysteresis. A missing or
-unsupported memory query disables new allocations. Device faults propagate.
+| Group | Name | Target |
+|---|---|---|
+| `deepmd.pt_expt` | `musa` | `deepmd_musa_ext.bootstrap` |
+| `deepmd.pt_expt.training_engine` | `fast_nano` | `deepmd_musa_ext.bootstrap:fast_nano_factory` |
+| `project.scripts` | `dpa-musa-freeze` | `deepmd_musa_ext.export.aoti:main` |
 
-For scratch, enter the device and stream contexts, then use
-`with pool.acquire(("g6", m, n, splits), size_in_bytes) as scratch:`.
-None means to take the native path before launch. Live tensors must stay
-within the borrow scope on that stream. The pool owns backing storage and
-reuses it only on the allocation stream. It never replays a failed operation.
-Do not retain these buffers inside a captured graph. For graph-owned storage
-or an external cache, use `reserve(("graph", signature), nbytes)` before
-allocation and `release(key)` after all users and in-flight events are done.
-The owning component must account for its own pinned and captured allocations.
-`clear()` evicts idle scratch and does not release external reservations.
-The manager reports byte counts, active loans, reuse and evictions via
-`stats()`. This is per-process accounting, not coordination across processes.
+Device selection is explicit; the host must request the MUSA provider:
 
-## S5000 measurement
+```sh
+DP_DEVICE_PROVIDER=musa dp --pt-expt train <input.json>
+DP_DEVICE_PROVIDER=musa dp --pt-expt test <model.pt2> -s <system> -n 112
+dpa-musa-freeze CHECKPOINT OUTPUT
+```
 
-[Raw observations](evidence/s5000-runtime.json) cover PyTorch 2.9 on a single
-MTT S5000. The registration test and the factory call before device resolution
-loaded no torch, torch_musa or Triton modules. Invalid ranks and budget
-overflow were rejected. Two device streams used distinct buffers, and both
-returned the expected values. All seven CPU unit tests also passed.
+Selecting the engine is likewise explicit (`training.execution_engine =
+"fast_nano"`). On a host whose SPI predates one of the two APIs the module still
+imports and registers only the API that is present.
 
-The synchronized scratch microbenchmark compared A, a fresh 2 MiB tensor
-plus fill on the native allocator, against B, acquire plus the same fill.
-After 24 warm-ups per arm, three ABBA blocks of 512 calls per arm measured
-median 11.35 µs for A and 19.22 µs for B. The manager added 7.87 µs per call.
-The purpose here is bounded reusable memory and stream isolation. End-to-end
-performance must be checked independently by each consumer.
+## 5. Measured benchmark and accuracy
+
+Source: `BENCHMARK_AND_SCOPE.md` (A01, `auto:1024 + HybridMuon`, 2,000 real
+`dp --pt-expt train` steps, single MTT S5000 card).
+
+| Platform / route | Engine | Launch-to-checkpoint | Steps 801–2000 steady | vs S5000 native | vs H20 native |
+|---|---|---:|---:|---:|---:|
+| S5000 native baseline (E) | `off` | ~170 s | 12,611 atoms/s | 1.00× | 0.35× |
+| S5000 unwired fallback (F) | `native` | 186.5 s | 12,784 atoms/s | 1.01× | 0.36× |
+| H20 native baseline | native `pt_expt` | 75.7 s | 35,711 atoms/s | 2.83× | 1.00× |
+| S5000 SPI wiring (F) | `fast_nano` | 73.08 s | 47,019 atoms/s | 3.73× | 1.32× |
+| **S5000 host+folded final (F)** | `fast_nano` | **55.79 s** | **77,195 atoms/s** | **6.12×** | **2.16×** |
+
+Engine receipt (final version): `steps=2000`, `atoms=2,160,000`,
+`supports_checked=2000`, `supports_refused=0`, `folded_steps=2000`,
+`folded_fallbacks=0`, `native_fallback_shapes=[]`.
+
+Independent 112-frame `dp --pt-expt test` science check (separate process):
+
+| Metric | S5000 native (E) | S5000 final (F, `model.pt2`) | Delta |
+|---|---:|---:|---:|
+| Energy RMSE / Natoms | 6.55208e-03 eV | 6.584093e-03 eV | +0.49 % |
+| Force RMSE | 1.903549e-01 eV/Å | 1.910452e-01 eV/Å | +0.36 % |
+
+Both deltas are within the ≤ 1 % gate. Folded-vs-eager single-step HybridMuon
+maximum relative difference: **9.07e-08**.
+
+## 6. Applicable boundary and fail-closed behaviour
+
+Accepted model/route (nothing outside this set is accelerated):
+
+- DPA4C-Nano architecture: `channels=8`, `lmax=2`, `neuron=96/96/96`,
+  17 optimizer tensors;
+- optimizer `HybridMuon` (Nesterov momentum + Magma damping + weight decay +
+  native Adam parameters);
+- `batch_size="auto:1024"`, FP32, MSE loss with energy and force terms, no
+  Huber loss, no intensive energy normalization;
+- HybridMuon matrices `min(rows, cols) <= 96` and `max(rows, cols) <= 128`.
+
+Fail-closed contract:
+
+- a non-Nano request is refused before any device state change; with policy
+  `required` the engine raises (`RuntimeError`) and no checkpoint is written;
+- with policy `auto` the host falls back to the byte-exact native path
+  (3-step weights vs pure `off`: `max_abs_diff = 0.0` over 174 tensors);
+- out-of-range matrix shapes or any other non-matching Muon configuration fall
+  back to the untouched eager optimizer step;
+- capture-time workspace scratch loans are refused (hot cache hits and cold
+  allocations alike), and also when the runtime cannot report the capture state;
+- the wheel bundles no MUSA binaries: `native/` carries only source
+  (`.cpp`, `.mu`, `.h`, `.py`, `.sh`); runtimes and `.mubin` builds stay outside
+  the distribution.
+
+## 7. Unit tests
+
+Tests are pure CPU and need no MUSA device; a system python with torch CPU is
+enough.
+
+```sh
+PYTHONPATH="$PWD" python3 -m pytest -q tests
+```
+
+Coverage: SPI v1 registration (engine and the optional guarded device provider),
+the `FastNanoEngine` admission accept and fail-closed refusal paths, folded
+HybridMuon numeric equivalence against an independently written CPU reference,
+the MUSA device/workspace guard (including capture-time refusal), the CSR
+adapter/frame-pool contracts, and the AOTI freeze adapter digests.
+
+Hardware probes (run on an S5000 when available):
+
+```sh
+python3 tests/probe_musa.py
+python3 tests/probe_capture_workspace.py
+```
+
+`probe_musa.py --absent` first checks the no-wheel case, then re-runs the real
+wheel entry point against a recording registry and the real device service.
+`probe_capture_workspace.py` verifies hot-cache and cold-allocation refusal
+inside a real graph capture, followed by two valid native graph replays on an
+idle card.
