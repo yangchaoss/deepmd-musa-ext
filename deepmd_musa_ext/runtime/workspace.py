@@ -115,6 +115,13 @@ class WorkspaceManager:
             stream.device != active.device or stream.musa_stream != active.musa_stream
         ):
             raise ValueError("Enter the requested stream context before acquiring")
+        # A scratch address cannot outlive this lexical loan inside a captured
+        # graph. Refuse both cache hits and allocations before touching storage.
+        if api.is_current_stream_capturing() is not False:
+            with self._lock:
+                self._misses += 1
+            yield None
+            return
         slot_key = (key, int(active.musa_stream))
         with self._lock:
             slot = self._slots.get(slot_key)

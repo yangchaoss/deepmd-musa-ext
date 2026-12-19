@@ -16,11 +16,13 @@ class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.stream = SimpleNamespace(device="musa:0", musa_stream=2)
         self.free = 800
+        self.capturing = False
         self.manager = workspace.WorkspaceManager("musa:0", budget_bytes=128, reserve_bytes=32)
         fake = SimpleNamespace(uint8="uint8", empty=lambda n, **kw: memoryview(bytearray(n)))
         for name, impl in [
             ("memory_info", lambda _: (self.free, 1024)),
             ("current_stream", lambda _: self.stream),
+            ("is_current_stream_capturing", lambda: self.capturing),
             ("_torch", lambda: fake),
         ]:
             stub = patch.object(device, name, impl)
@@ -113,6 +115,24 @@ assert 'torch' not in sys.modules
         with patch.object(os, "getpid", return_value=-1):
             with self.assertRaises(RuntimeError):
                 w.clear()
+
+    def test_capture_refuses_hot_and_cold_loans(self):
+        w = self.manager
+        with w.acquire("hot", 32) as original:
+            self.assertIsNotNone(original)
+        self.capturing = True
+        for key in ("hot", "cold"):
+            with w.acquire(key, 32) as scratch:
+                self.assertIsNone(scratch)
+        self.assertEqual(w.stats()["hits"], 0)
+        self.assertEqual(w.stats()["slots"], 1)
+        self.assertEqual(w.stats()["refusals"], 2)
+
+    def test_unknown_capture_state_refuses_loan(self):
+        with patch.object(device, "is_current_stream_capturing", return_value=None):
+            with self.manager.acquire("cold", 32) as scratch:
+                self.assertIsNone(scratch)
+        self.assertEqual(self.manager.stats()["slots"], 0)
 
     def test_hysteresis_and_streams(self):
         w = self.manager

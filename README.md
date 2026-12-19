@@ -88,6 +88,11 @@ a device service is called. It checks the PrivateUse1 device mapping and
 validates LOCAL_RANK before binding.
 
 Run `python -B -m unittest discover -v -s tests` from the source checkout.
+The scratch manager refuses both cached and new loans whenever the active
+stream is capturing, and also refuses when the runtime cannot answer the
+capture query. Run `python tests/probe_capture_workspace.py` on an idle S5000
+to verify hot-cache and cold-allocation refusal inside a real graph capture,
+followed by two valid native graph replays.
 For the hardware test, first run `python tests/probe_musa.py --absent` in an
 environment without the wheel. Then install the wheel in an isolated copy or
 unzip it into an empty directory placed first on PYTHONPATH and run
