@@ -128,27 +128,32 @@ imports and registers only the API that is present.
 
 ### 4.1 One-shot install of the coordinated stack
 
-Acceleration needs all four trunks present at once: the `deepmd-kit` host that
-owns the CLI and the SPI, this package (device provider + `fast_nano` engine +
-AOTI freeze), `dpa-accel-replay` (evaluation graph replay + R3-H HybridMuon NS5
-kernels) and `dpa-accel-csr` (V22 dense neighbours + deterministic CSR).
-`scripts/install_middleware.sh` clones, installs and compiles them in the
-required order, then prints the environment and the verification commands:
+The middleware is strictly **three routes = three repositories**. Acceleration
+needs all three trunks present at once: the `deepmd-kit` host that owns the CLI
+and the SPI (route 1), this package with the device provider + `fast_nano` engine
++ AOTI freeze (route 2), and `dpa-accel-replay`, the MUSA low-level runtime and
+operator route (route 3: `compile2`, `eval_graph_replay`, R3-H HybridMuon NS5
+kernels, and the `musa_ops` V22 dense neighbours + deterministic CSR operators).
+`dpa-accel-csr` was folded into route 3 and archived, so it is no longer a
+separate install input. `scripts/install_middleware.sh` clones, installs and
+compiles the three repositories in the required order, then prints the
+environment and the verification commands:
 
 ```sh
 scripts/install_middleware.sh --workdir ./dpa-musa-middleware --verify
 ```
 
 Options: `--workdir`, `--python`, `--venv`, `--prefix`, `--org`, `--github`,
-`--branch-kit/-ext/-replay/-csr`, `--skip-clone`, `--skip-build` (install the
+`--branch-kit/-ext/-replay`, `--skip-clone`, `--skip-build` (install the
 wheels only and reuse existing `native/` builds) and `--verify` (check the entry
 points and native artifacts, then run the pure-CPU unit tests). Defaults:
-`--org yangchaoss`, `deepmd-kit@master` and the other three `@main`; the two
+`--org yangchaoss`, `deepmd-kit@master` and the other two `@main`; the two
 `native/` trees are compiled into `build/fused` (`libdpa4c_train.so` +
 `dpa4c_train_kernels.mubin`) and `build/hybridmuon` (`hybridmuon_ns5.mubin` +
 `libmusa_driver_bridge.so`). Only Python sources are installed into the
 environment; the native trees are built separately with the MUSA toolchain and
-are bundled into no wheel.
+are bundled into no wheel. See [`USAGE_ZH.md`](USAGE_ZH.md) for the Chinese
+three-route mapping.
 
 ## 5. Measured benchmark and accuracy
 
@@ -156,8 +161,8 @@ Measured on the F card (Job `2130628695264600064`, a single MTT S5000) directly
 from the merged trunks with no compatibility shim: `deepmd-kit@master`
 `9977afefc29ebb4608653c8009285c02d864bb8e`, `deepmd-musa-ext@main`
 `96840e485cf09a0d27d9b9138c0209edc4df4edf`, `dpa-accel-replay@main`
-`51a88ba7dbb79f011831ab3380840cda1181a002`, `dpa-accel-csr@main`
-`2b6c7c70cfcb5f1eed831bc7e61e28eabf52ea3a`.
+`51a88ba7dbb79f011831ab3380840cda1181a002`. The `v1.0.0-nano` three-repo tags
+reproduce this recipe end to end (see the release notes).
 
 A01, `batch_size="auto:1024"` + `HybridMuon`, `policy=required`,
 `engine=fast_nano`, trained from scratch over a full 2,000 real

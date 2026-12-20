@@ -1,17 +1,19 @@
 # MUSA + DPA 多仓库联合使用说明（`v1.0.0-nano`）
 
-> 本文档面向直接使用本中间件的用户，说明 4 个仓库如何配合、代码基线、软硬件版本、配置写法，以及最终实测结果。
+> 本文档面向直接使用本中间件的用户，说明 3 个仓库（**3 条路线 = 3 仓库**）如何配合、代码基线、软硬件版本、配置写法，以及最终实测结果。
 
 ---
 
-## 一、仓库分工与代码基线（3 条路线）
+## 一、仓库分工与代码基线（3 条路线 = 3 个仓库）
 
 | 路线 | 仓库 | 代码基线 | 职责 |
 |---|---|---|---|
 | **路线 1（通用源码）** | `yangchaoss/deepmd-kit`（`master` / `v1.0.0-nano`） | `deepmodeling/deepmd-kit` `08585ee2` | 提供设备无关的 `training_engine` / `eval_graph_replay` SPI、精度与采样修复 |
 | **路线 2（DPA MUSA 适配）** | `yangchaoss/deepmd-musa-ext`（`main` / `v1.0.0-nano`） | `90ccaa09` | **主入口包**：`FastNanoEngine`、多帧 C++ 融合核、`AOTI` 冻结、一键安装脚本 |
-| **路线 3（MUSA 底层与算子）** | `yangchaoss/dpa-accel-replay`（`main` / `v1.0.0-nano`） | `2cbe3990` | `compile2` 缓存守卫、`eval_graph_replay`、全形状 C++ `HybridMuon` NS5 |
-| **路线 3（MUSA 底层与算子）** | `yangchaoss/dpa-accel-csr`（`main` / `v1.0.0-nano`） | `f7e82e7d` | V22 稠密邻居构建与确定性无锁 CSR 归约算子 |
+| **路线 3（MUSA 底层与算子）** | `yangchaoss/dpa-accel-replay`（`main` / `v1.0.0-nano`） | `2cbe3990` | `compile2` 缓存守卫、`eval_graph_replay`、全形状 C++ `HybridMuon` NS5，以及 `musa_ops` 的 V22 稠密邻居构建与确定性无锁 CSR 归约算子 |
+
+> 原第 4 个仓库 `yangchaoss/dpa-accel-csr`（V22 + CSR 算子）已并入
+> `yangchaoss/dpa-accel-replay`（路线 3）并归档为只读，不再是单独的安装输入。
 
 ---
 
@@ -28,7 +30,7 @@
 
 ## 三、三步快速上手
 
-### 第 1 步：一键克隆、编译并安装全部 4 个仓库
+### 第 1 步：一键克隆、编译并安装全部 3 个仓库
 ```bash
 git clone -b v1.0.0-nano https://github.com/yangchaoss/deepmd-musa-ext.git
 cd deepmd-musa-ext
@@ -37,10 +39,9 @@ bash scripts/install_middleware.sh \
   --branch-kit v1.0.0-nano \
   --branch-ext v1.0.0-nano \
   --branch-replay v1.0.0-nano \
-  --branch-csr v1.0.0-nano \
   --verify
 ```
-安装完成后按脚本末尾打印提示导出 `PYTHONPATH` / `LD_LIBRARY_PATH`（若跳过 `--verify`，也可手动按同样顺序 `pip install --no-deps -e` 四个仓库并执行两棵 `native/build.sh`）。
+安装完成后按脚本末尾打印提示导出 `PYTHONPATH` / `LD_LIBRARY_PATH`（若跳过 `--verify`，也可手动按同样顺序 `pip install --no-deps -e` 三个仓库并执行两棵 `native/build.sh`）。
 
 ### 第 2 步：在训练配置 `input.json` 中启用加速引擎
 在原有 `DPA4C-Nano` 配置的 `"training"` 段加入：
