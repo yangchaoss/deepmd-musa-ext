@@ -57,12 +57,14 @@ for name in ['deepmd', 'deepmd.pt_expt', 'deepmd.pt_expt.utils', 'deepmd.pt_expt
     sys.modules[name] = ModuleType(name)
 sys.modules[name].register_engine = lambda *args, **kwargs: calls.append((args, kwargs))
 import deepmd_musa_ext.bootstrap
-assert len(calls) == 1
-(name, factory), kwargs = calls[0]
-assert name == 'fast_nano'
-assert callable(factory)
-assert kwargs['api_version'] == 1
+assert len(calls) == 2, calls
+names = sorted(c[0][0] for c in calls)
+assert names == ['fast_nano', 'musa_general'], names
+for (name, factory), kwargs in calls:
+    assert callable(factory)
+    assert kwargs['api_version'] == 1
 assert 'deepmd_musa_ext.nano.spi_engine' not in sys.modules
+assert 'deepmd_musa_ext.dpa_adapter' not in sys.modules
 assert not {'torch', 'torch_musa', 'triton'}.intersection(sys.modules)
 """],
             check=True,

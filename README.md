@@ -155,6 +155,27 @@ environment; the native trees are built separately with the MUSA toolchain and
 are bundled into no wheel. See [`USAGE_ZH.md`](USAGE_ZH.md) for the Chinese
 three-route mapping.
 
+### 4.2 One engine for the whole DPA family, and why no variable is needed
+
+Installing the wheel is enough to switch a machine on. Importing `deepmd`
+loads this package, which looks for a MUSA device, binds it when one is present,
+and registers two training engines:
+
+- `musa_general` — the unified entry point for the whole DPA4/DPA4C family
+  (`Nano`, `Mini`, `Air`, `Plus`). Each training step is classified before any
+  device state changes: a layout matching the tuned `DPA4C-Nano` case is passed
+  silently to the fused multi-frame routine, and every other DPA request goes
+  through the general MUSA path. A request that cannot be served is refused
+  with a stated reason instead of producing a wrong number.
+- `fast_nano` — kept unchanged so existing `v1.0.0-nano` configurations keep
+  working. New runs can use `musa_general` for all model sizes.
+
+Nothing has to be exported. `DP_DEVICE_PROVIDER` is still readable as an
+optional override: `musa` insists on the MUSA runtime and stops with an error
+if it is absent, while `off` (also `cpu`, `cuda`, `none`) skips the automatic
+bind. Without the variable, a host without MUSA simply stays on its normal
+device. Details and the Chinese guide: [`USAGE_ZH.md`](USAGE_ZH.md).
+
 ## 5. Measured benchmark and accuracy
 
 Measured on a single MTT S5000 (80 GB) directly
