@@ -1,5 +1,7 @@
 # deepmd-musa-ext
 
+> 中文多仓库快速上手与最终结果总览请见 [USAGE_ZH.md](USAGE_ZH.md)。
+
 Opt-in MUSA middleware for the DeePMD-kit `pt_expt` (PyTorch Export) route:
 a `fast_nano` training-engine SPI provider, a rank-local MUSA device/workspace
 provider, and a portable AOTI freeze front end. The wheel is Python source only;
@@ -12,7 +14,7 @@ batch, loss or model on its own.
 |---|---|
 | GPU | MTT S5000 (single card per rank) |
 | Platform | MUSA; `torch_musa`; PyTorch 2.9.0 |
-| Host | DeePMD-kit `pt_expt` (integrated and measured at upstream `9314b9f8`) |
+| Host | DeePMD-kit `pt_expt` (integrated and measured at upstream `08585ee2`) |
 | CLI | `dp --pt-expt train` / `dp --pt-expt freeze` / `dp --pt-expt test` |
 | Python | >= 3.10 |
 | Runtime deps | `numpy>=1.23` only |
