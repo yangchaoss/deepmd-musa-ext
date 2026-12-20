@@ -66,6 +66,27 @@ DP_DEVICE_PROVIDER=musa dp --pt-expt freeze -c model.ckpt.pt -o model.pt2
 DP_DEVICE_PROVIDER=musa DP_PT_EXPT_EVAL_GRAPH_REPLAY=required dp --pt-expt test -m model.pt2 -s <test_system> -n 112
 ```
 
+### 补充：一个引擎跑全系模型，且默认不需要设环境变量
+
+装好 wheel 就会自动生效：`import deepmd` 时会加载本仓库，自动探测机器上有没有 MUSA
+设备；有就绑定，没有就保持原来的设备，不需要额外开关。同时注册两个训练引擎：
+
+- **`musa_general`（推荐，全系通用）**：`DPA4`/`DPA4C` 全家族（`Nano`、`Mini`、
+  `Air`、`Plus`）共用同一个入口。每步训练开始前先判断模型属于哪一类：如果正好是
+  调优过的 `DPA4C-Nano` 结构，就静默走原有的融合快路径，无需用户声明；其余 DPA
+  模型走通用 MUSA 路径。遇到确实不支持的模型会明确报错并给出原因，不会悄悄算出
+  错误结果。
+- **`fast_nano`**：保持原样，老的 `v1.0.0-nano` 配置继续可用。新任务建议直接用
+  `musa_general`，它对所有尺寸都适用。
+
+`DP_DEVICE_PROVIDER` 仍然保留，但只是**可选覆盖**，不设也能跑：
+
+| 取值 | 行为 |
+|---|---|
+| 不设（默认） | 自动探测并绑定 MUSA；没有 MUSA 就正常走原设备 |
+| `musa` | 强制使用 MUSA，缺运行时会直接报错退出（便于排查环境） |
+| `off` / `cpu` / `cuda` / `none` | 不做自动绑定，完全按老方式手动指定设备 |
+
 ---
 
 ## 四、总测试配置与最终结果对比

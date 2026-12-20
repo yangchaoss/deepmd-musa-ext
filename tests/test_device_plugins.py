@@ -105,7 +105,11 @@ class MountTests(unittest.TestCase):
         receipt = {"hooks": []}
         with patch.object(plugin, "_import_torch_musa", return_value=torch), patch.object(
             plugin, "_bind_export_adapters", side_effect=lambda r: r.update(export_adapters=[])
-        ), patch.object(plugin, "_publish_host_device", side_effect=lambda t, n, r: r.update(host_device="musa:0")), patch.object(
+        ), patch.object(
+            plugin,
+            "_publish_host_device",
+            side_effect=lambda t, n, r: r.update(host_device="musa:0"),
+        ), patch.object(
             plugin, "_bind_route3_operators", side_effect=lambda r: r.update(route3_modules=[])
         ):
             plugin._bind_musa(receipt)
