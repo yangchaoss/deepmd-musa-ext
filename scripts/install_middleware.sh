@@ -32,13 +32,13 @@ One-shot installer for the DPA4C-Nano MUSA `pt_expt` middleware stack.
 It clones the three coordinated source repositories (three routes = three
 repositories), installs them into the active Python environment in the correct
 order, compiles the two private native build trees that the `fast_nano` engine
-and the R3-H HybridMuon orthogonalizer load at runtime, and finally prints the
+and the Route-3 HybridMuon orthogonalizer load at runtime, and finally prints the
 environment variables and the CLI commands that select and exercise the
 accelerated route.
 
   deepmd-kit       host `dp --pt-expt` CLI + accelerator SPI v1 (branch master)
   deepmd-musa-ext  fast_nano engine, MUSA device/workspace, AOTI freeze (main)
-  dpa-accel-replay MUSA low-level route 3: eval_graph_replay SPI, R3-H C++
+  dpa-accel-replay MUSA low-level route 3: eval_graph_replay SPI, Route-3 C++
                    HybridMuon NS5 kernels, V22 neighbours + deterministic CSR (main)
 
 Usage:
@@ -117,7 +117,7 @@ build_fused() {
 }
 
 build_hybridmuon() {
-    # R3-H C++ HybridMuon NS5 kernels + MUSA driver bridge (dpa-accel-replay/native).
+    # Route-3 C++ HybridMuon NS5 kernels + MUSA driver bridge (dpa-accel-replay/native).
     local out="${DP_MUSA_HYBRIDMUON_BUILD:-$WORKDIR/build/hybridmuon}"
     mkdir -p "$out"
     log "compile dpa-accel-replay/native -> $out"
