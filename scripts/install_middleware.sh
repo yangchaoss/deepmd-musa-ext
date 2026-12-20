@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 #
 # One-shot installer for the DPA4C-Nano MUSA `pt_expt` middleware stack:
-# clone deepmd-kit + deepmd-musa-ext + dpa-accel-replay + dpa-accel-csr,
+# clone deepmd-kit + deepmd-musa-ext + dpa-accel-replay,
 # install them in order, compile both native build trees, then print the
 # environment variables and verification commands. Run with --help for options.
 set -euo pipefail
@@ -17,7 +17,6 @@ VENV_DIR=""
 BRANCH_KIT="${DPA_MUSA_BRANCH_KIT:-master}"
 BRANCH_EXT="${DPA_MUSA_BRANCH_EXT:-main}"
 BRANCH_REPLAY="${DPA_MUSA_BRANCH_REPLAY:-main}"
-BRANCH_CSR="${DPA_MUSA_BRANCH_CSR:-main}"
 
 SKIP_BUILD=0
 SKIP_CLONE=0
@@ -30,16 +29,17 @@ usage() {
     cat <<'USAGE'
 One-shot installer for the DPA4C-Nano MUSA `pt_expt` middleware stack.
 
-It clones the four coordinated source repositories, installs them into the
-active Python environment in the correct order, compiles the two private
-native build trees that the `fast_nano` engine and the R3-H HybridMuon
-orthogonalizer load at runtime, and finally prints the environment variables
-and the CLI commands that select and exercise the accelerated route.
+It clones the three coordinated source repositories (three routes = three
+repositories), installs them into the active Python environment in the correct
+order, compiles the two private native build trees that the `fast_nano` engine
+and the R3-H HybridMuon orthogonalizer load at runtime, and finally prints the
+environment variables and the CLI commands that select and exercise the
+accelerated route.
 
   deepmd-kit       host `dp --pt-expt` CLI + accelerator SPI v1 (branch master)
   deepmd-musa-ext  fast_nano engine, MUSA device/workspace, AOTI freeze (main)
-  dpa-accel-replay eval_graph_replay SPI + R3-H C++ HybridMuon NS5 kernels (main)
-  dpa-accel-csr    V22 dense neighbours + deterministic CSR operators (main)
+  dpa-accel-replay MUSA low-level route 3: eval_graph_replay SPI, R3-H C++
+                   HybridMuon NS5 kernels, V22 neighbours + deterministic CSR (main)
 
 Usage:
   scripts/install_middleware.sh [options]
@@ -49,12 +49,11 @@ Options:
   --python PATH        Python interpreter to install into (default: python3)
   --prefix DIR         pass DIR to `pip install --prefix DIR` (default: none)
   --venv DIR           create and use a virtual environment at DIR
-  --org NAME           GitHub org/user that hosts the four repos (default: yangchaoss)
+  --org NAME           GitHub org/user that hosts the three repos (default: yangchaoss)
   --github URL         GitHub base URL (default: https://github.com)
   --branch-kit REF     deepmd-kit ref (default: master)
   --branch-ext REF     deepmd-musa-ext ref (default: main)
   --branch-replay REF  dpa-accel-replay ref (default: main)
-  --branch-csr REF     dpa-accel-csr ref (default: main)
   --skip-build         install wheels only; do not compile `native/`
   --skip-clone         reuse existing checkouts under --workdir
   --verify             after install, check entry points, native artifacts and run
@@ -79,7 +78,6 @@ parse_args() {
             --branch-kit) BRANCH_KIT="$2"; shift 2 ;;
             --branch-ext) BRANCH_EXT="$2"; shift 2 ;;
             --branch-replay) BRANCH_REPLAY="$2"; shift 2 ;;
-            --branch-csr) BRANCH_CSR="$2"; shift 2 ;;
             --skip-build) SKIP_BUILD=1; shift ;;
             --skip-clone) SKIP_CLONE=1; shift ;;
             --verify) VERIFY=1; shift ;;
@@ -228,7 +226,6 @@ main() {
         clone_repo deepmd-kit "$BRANCH_KIT"
         clone_repo deepmd-musa-ext "$BRANCH_EXT"
         clone_repo dpa-accel-replay "$BRANCH_REPLAY"
-        clone_repo dpa-accel-csr "$BRANCH_CSR"
     fi
 
     # Install order matters: the replay wheel depends on deepmd-musa-ext, and
@@ -237,7 +234,6 @@ main() {
     pip_install "$WORKDIR/deepmd-kit"
     pip_install "$WORKDIR/deepmd-musa-ext"
     pip_install "$WORKDIR/dpa-accel-replay"
-    pip_install "$WORKDIR/dpa-accel-csr"
 
     if [ "$SKIP_BUILD" -eq 0 ]; then
         build_fused
