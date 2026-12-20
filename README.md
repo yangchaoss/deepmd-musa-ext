@@ -28,7 +28,7 @@ The host CLI owns training, but delegates the per-step training math and the
 device services through the `deepmd.pt_expt.accelerator` SPI v1. `deepmd-musa-ext`
 registers into that SPI and routes the validated DPA4C-Nano `auto:1024` step
 through a multi-frame fused C++ core, folds the HybridMuon Muon stage into a
-single R3-H launch, and bounds MUSA memory with an explicit workspace guard.
+single Route-3 MUSA launch, and bounds MUSA memory with an explicit workspace guard.
 Everything else is refused or falls back to the untouched native path.
 
 ```
@@ -50,7 +50,7 @@ Everything else is refused or falls back to the untouched native path.
       (auto:1024 frame pool: nano/frame_store.py,                    │
        nano/deepmd_csr_adapter.py)                                   │
                                │                                     │
-                               ├─► R3-H C++ HybridMuon NS5 orthogonalizer
+                               ├─► Route-3 C++ HybridMuon NS5 orthogonalizer
                                │     (nano/native_hybridmuon_ns5.py)
                                │                                     │
     device provider  ──► deepmd_musa_ext.device (MusaDevice)         │
@@ -73,7 +73,7 @@ Everything else is refused or falls back to the untouched native path.
    per frame, and the valid mask excludes padding.
 3. **Folded HybridMuon.** `nano/native_hybridmuon_ns5.py` folds the Muon stage
    (Nesterov momentum, Magma damping, weight decay and the Gram / Newton-Schulz
-   update) of a validated HybridMuon step into one R3-H `apply_step` launch; the
+   update) of a validated HybridMuon step into one Route-3 `apply_step` launch; the
    Adam stage remains eager. Out-of-range matrices, non-single-block batches,
    per-parameter Adam clocks or a non-default `lr_adjust` fall back to the
    untouched eager implementation with the orthogonalizer hook still installed.
@@ -132,7 +132,7 @@ The middleware is strictly **three routes = three repositories**. Acceleration
 needs all three trunks present at once: the `deepmd-kit` host that owns the CLI
 and the SPI (route 1), this package with the device provider + `fast_nano` engine
 + AOTI freeze (route 2), and `dpa-accel-replay`, the MUSA low-level runtime and
-operator route (route 3: `compile2`, `eval_graph_replay`, R3-H HybridMuon NS5
+operator route (route 3: `compile2`, `eval_graph_replay`, Route-3 HybridMuon NS5
 kernels, and the `musa_ops` V22 dense neighbours + deterministic CSR operators).
 `dpa-accel-csr` was folded into route 3 and archived, so it is no longer a
 separate install input. `scripts/install_middleware.sh` clones, installs and
@@ -157,22 +157,22 @@ three-route mapping.
 
 ## 5. Measured benchmark and accuracy
 
-Measured on the F card (Job `2130628695264600064`, a single MTT S5000) directly
+Measured on a single MTT S5000 (80 GB) directly
 from the merged trunks with no compatibility shim: `deepmd-kit@master`
 `9977afefc29ebb4608653c8009285c02d864bb8e`, `deepmd-musa-ext@main`
 `96840e485cf09a0d27d9b9138c0209edc4df4edf`, `dpa-accel-replay@main`
 `51a88ba7dbb79f011831ab3380840cda1181a002`. The `v1.0.0-nano` three-repo tags
 reproduce this recipe end to end (see the release notes).
 
-A01, `batch_size="auto:1024"` + `HybridMuon`, `policy=required`,
+DPA4C-Nano standard benchmark dataset (`A01`, mean 1,080 atoms/step), `batch_size="auto:1024"` + `HybridMuon`, `policy=required`,
 `engine=fast_nano`, trained from scratch over a full 2,000 real
 `dp --pt-expt train` steps:
 
 | Platform / route | Engine | Launch-to-checkpoint | Steps 801–2000 steady | vs S5000 native | vs H20 native |
 |---|---|---:|---:|---:|---:|
-| S5000 native baseline (E) | `off` | ~170 s | 12,611 atoms/s | 1.00× | 0.35× |
+| S5000 native baseline | `off` | ~170 s | 12,611 atoms/s | 1.00× | 0.35× |
 | H20 native baseline | native `pt_expt` | 75.7 s | 35,711 atoms/s | 2.83× | 1.00× |
-| **S5000 host+folded trunk (F)** | `fast_nano` | **58.59 s** | **75,553 atoms/s** | **5.99×** | **2.12×** |
+| **S5000 `fast_nano` (`main`)** | `fast_nano` | **58.59 s** | **75,553 atoms/s** | **5.99×** | **2.12×** |
 
 Engine receipt: `steps=2000`, `atoms=2,160,000`, `supports_checked=2000`,
 `supports_refused=0`, `folded_steps=2000`, `folded_fallbacks=0`,
@@ -182,12 +182,12 @@ Engine receipt: `steps=2000`, `atoms=2,160,000`, `supports_checked=2000`,
 `dp --pt-expt freeze` exports a portable graph `.pt2` (`lower_kind=graph`, sha256
 `faab280e6c3818bbe59a29ea46bd2e01784dfc8ac6f17805063a6457f04639b8`). An
 independent process then runs the 112-frame `dp --pt-expt test` twice on that
-frozen model — native lower (E) and `DP_PT_EXPT_EVAL_GRAPH_REPLAY=required` (F):
+frozen model — native lower and `DP_PT_EXPT_EVAL_GRAPH_REPLAY=required`:
 
 | Route | Energy RMSE / Natoms | Force RMSE |
 |---|---:|---:|
-| E: native lower | 2.249909e-01 eV | 1.663459e+00 eV/Å |
-| F: graph replay (required) | 2.249909e-01 eV | 1.663459e+00 eV/Å |
+| Native lower | 2.249909e-01 eV | 1.663459e+00 eV/Å |
+| Graph replay (`required`) | 2.249909e-01 eV | 1.663459e+00 eV/Å |
 | Delta | 0.00 % | 0.00 % |
 
 Both routes agree exactly, so the portable freeze reproduces the native
