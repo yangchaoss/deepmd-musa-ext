@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Zero-environment-variable device-plugin mount and its fail-closed modes."""
+
+import os
+import subprocess
+import sys
+import unittest
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+from deepmd_musa_ext import plugin
+
+
+class _FakeMusa:
+    def __init__(self):
+        self._current = None
+        self.set_calls = []
+
+    def set_device(self, rank):
+        self.set_calls.append(rank)
+        self._current = rank
+
+    def current_device(self):
+        return self._current
+
+    def device_count(self):
+        return 1
+
+
+class _FakeTorch:
+    def __init__(self):
+        self.musa = _FakeMusa()
+        self._C = SimpleNamespace(
+            _dispatch_key_for_device=lambda name: "PrivateUse1",
+            _get_privateuse1_backend_name=lambda: "musa",
+        )
+        self.library = SimpleNamespace(Library=self._library)
+        self.device = lambda spec: SimpleNamespace(type="musa", index=spec)
+
+    libraries = []
+
+    def _library(self, namespace, kind, dispatch):
+        handle = SimpleNamespace(namespace=namespace, kind=kind, dispatch=dispatch)
+        self.libraries.append(handle)
+        return handle
+
+
+class MountTests(unittest.TestCase):
+    def setUp(self):
+        plugin.reset_for_tests()
+        self.addCleanup(plugin.reset_for_tests)
+        self.addCleanup(lambda: os.environ.pop(plugin.PROVIDER_ENV, None))
+        self.addCleanup(lambda: os.environ.pop("LOCAL_RANK", None))
+        self.addCleanup(lambda: os.environ.pop("DEVICE", None))
+
+    def test_auto_without_runtime_is_a_clean_noop(self):
+        with patch.object(plugin, "_find_musa", return_value=False):
+            result = plugin.mount()
+        self.assertFalse(result["mounted"])
+        self.assertEqual(result["backend"], "none")
+        self.assertEqual(result["requested"], "auto")
+        self.assertEqual(result["reason"], "torch_musa is not installed")
+
+    def test_auto_with_runtime_binds_exactly_once(self):
+        calls = []
+
+        def bind(receipt):
+            calls.append(dict(receipt))
+            receipt.update(device="musa:0", dispatch_key="PrivateUse1", privateuse1="musa")
+
+        with patch.object(plugin, "_find_musa", return_value=True), patch.object(
+            plugin, "_bind_musa", side_effect=bind
+        ):
+            first = plugin.mount()
+            second = plugin.mount()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(first["mounted"])
+        self.assertEqual(first["backend"], "musa")
+        self.assertIsNot(second, first)
+
+    def test_explicit_off_opts_out_even_with_runtime(self):
+        os.environ[plugin.PROVIDER_ENV] = "off"
+        bind = []
+        with patch.object(plugin, "_find_musa", return_value=True), patch.object(
+            plugin, "_bind_musa", side_effect=lambda r: bind.append(1)
+        ):
+            result = plugin.mount()
+        self.assertEqual(bind, [])
+        self.assertFalse(result["mounted"])
+        self.assertIn("opts out", result["reason"])
+
+    def test_explicit_musa_without_runtime_fails_closed(self):
+        os.environ[plugin.PROVIDER_ENV] = "musa"
+        with patch.object(plugin, "_find_musa", return_value=False):
+            with self.assertRaises(RuntimeError):
+                plugin.mount()
+            # The failed bind is not marked complete, so a retry still fails closed.
+            self.assertFalse(plugin.receipt()["mounted"])
+            with self.assertRaises(RuntimeError):
+                plugin.mount()
+
+    def test_bind_binds_device_operators_and_export(self):
+        torch = _FakeTorch()
+        torch.libraries.clear()
+        receipt = {"hooks": []}
+        with patch.object(plugin, "_import_torch_musa", return_value=torch), patch.object(
+            plugin, "_bind_export_adapters", side_effect=lambda r: r.update(export_adapters=[])
+        ), patch.object(plugin, "_publish_host_device", side_effect=lambda t, n, r: r.update(host_device="musa:0")), patch.object(
+            plugin, "_bind_route3_operators", side_effect=lambda r: r.update(route3_modules=[])
+        ):
+            plugin._bind_musa(receipt)
+        self.assertEqual(torch.musa.set_calls, [0])
+        self.assertEqual(receipt["dispatch_key"], "PrivateUse1")
+        self.assertEqual(receipt["privateuse1"], "musa")
+        self.assertIn("torch.library:deepmd@PrivateUse1", receipt["hooks"])
+        self.assertEqual(len(torch.libraries), 1)
+        self.assertEqual(torch.libraries[0].namespace, "deepmd")
+        self.assertEqual(torch.libraries[0].dispatch, "PrivateUse1")
+        self.assertEqual(receipt["host_device"], "musa:0")
+
+    def test_local_rank_rejects_invalid_values(self):
+        for raw in ("-1", "2.5", "x"):
+            os.environ["LOCAL_RANK"] = raw
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                plugin._local_rank()
+        os.environ["LOCAL_RANK"] = "3"
+        self.assertEqual(plugin._local_rank(), 3)
+        del os.environ["LOCAL_RANK"]
+        self.assertEqual(plugin._local_rank(), 0)
+
+    def test_publish_host_device_fills_cpu_default(self):
+        env_module = ModuleType("deepmd.pt_expt.utils.env")
+        env_module.DEVICE = SimpleNamespace(type="cpu")
+        torch = SimpleNamespace(device=lambda spec: SimpleNamespace(type="musa", index=0))
+        with patch.dict(
+            sys.modules,
+            {
+                "deepmd": ModuleType("deepmd"),
+                "deepmd.pt_expt": ModuleType("deepmd.pt_expt"),
+                "deepmd.pt_expt.utils": ModuleType("deepmd.pt_expt.utils"),
+                "deepmd.pt_expt.utils.env": env_module,
+            },
+        ):
+            plugin._publish_host_device(torch, 0, {})
+        self.assertEqual(env_module.DEVICE.type, "musa")
+        self.assertEqual(env_module.DEVICE.index, 0)
+
+    def test_mount_never_imports_torch_without_a_runtime(self):
+        code = """
+import sys
+from deepmd_musa_ext import plugin
+assert plugin.mount()["mounted"] is False
+assert 'torch' not in sys.modules and 'torch_musa' not in sys.modules
+"""
+        subprocess.run([sys.executable, "-S", "-c", code], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

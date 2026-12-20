@@ -13,8 +13,12 @@ dependencies = ["numpy>=1.23"]
 [project.entry-points."deepmd.pt_expt"]
 musa = "deepmd_musa_ext.bootstrap"
 
+[project.entry-points."deepmd.pt_expt.device_plugins"]
+musa = "deepmd_musa_ext.plugin:mount"
+
 [project.entry-points."deepmd.pt_expt.training_engine"]
 fast_nano = "deepmd_musa_ext.bootstrap:fast_nano_factory"
+musa_general = "deepmd_musa_ext.bootstrap:general_dpa_factory"
 
 [project.scripts]
 dpa-musa-freeze = "deepmd_musa_ext.export.aoti:main"
