@@ -70,7 +70,7 @@ DP_DEVICE_PROVIDER=musa DP_PT_EXPT_EVAL_GRAPH_REPLAY=required dp --pt-expt test 
 
 ## 四、总测试配置与最终结果对比
 
-- **测试配置与路线参数**：`DPA4C-Nano`（`channels=8`, `lmax=2`, `neuron=[96,96,96]`）、数据集 `A01`、`FP32`、`batch_size="auto:1024"`（`1,080 atoms/step`）、完整原生 `HybridMuon`（17 个张量）、`dp --pt-expt train` 2,000 步（Launch-to-Checkpoint 总墙钟 & 第 801–2,000 步稳态吞吐）+ 112 帧独立 `dp --pt-expt test`。
+- **测试配置与路线参数**：`DPA4C-Nano`（`channels=8`, `lmax=2`, `neuron=[96,96,96]`）、DPA4C-Nano 标准测试集（`A01`，均值 `1,080 atoms/step`）、`FP32`、`batch_size="auto:1024"`（`1,080 atoms/step`）、完整原生 `HybridMuon`（17 个张量）、`dp --pt-expt train` 2,000 步（Launch-to-Checkpoint 总墙钟 & 第 801–2,000 步稳态吞吐）+ 112 帧独立 `dp --pt-expt test`。
 
 | 平台与路线 | 稳态吞吐 (`atoms/s`) | 2,000 步总墙钟 (`s`) | 能量 RMSE (`eV/atom`) | 力 RMSE (`eV/Å`) |
 |---|---:|---:|---:|---:|
