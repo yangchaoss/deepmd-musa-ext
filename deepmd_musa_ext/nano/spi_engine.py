@@ -226,8 +226,8 @@ def _build_bundle(
 ) -> dict[str, Any]:
     """Build the per-frame dataset arrays for one live frame.
 
-    Mirrors the frame body of ``native/bench_fused.build_batch`` so the fused
-    core sees exactly the verified multi-frame CSR layout.
+    Matches the verified multi-frame CSR layout fed to the fused core in
+    ``native/dpa4c_train_engine.cpp``.
     """
     import numpy as np
     from deepmd.dpmodel.utils.neighbor_graph import build_neighbor_graph
