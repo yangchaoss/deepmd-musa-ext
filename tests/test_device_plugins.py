@@ -149,6 +149,22 @@ class MountTests(unittest.TestCase):
         self.assertEqual(env_module.DEVICE.type, "musa")
         self.assertEqual(env_module.DEVICE.index, 0)
 
+    def test_route3_operators_register_by_import(self):
+        dpa_ops = ModuleType("deepmd_musa_replay.dpa_ops")
+        dpa_ops.register_deepmd_ops = None
+        receipt = {"hooks": []}
+        with patch.dict(
+            sys.modules,
+            {
+                "musa_ops": ModuleType("musa_ops"),
+                "deepmd_musa_replay": ModuleType("deepmd_musa_replay"),
+                "deepmd_musa_replay.dpa_ops": dpa_ops,
+            },
+        ):
+            plugin._bind_route3_operators(receipt)
+        self.assertIn("deepmd_musa_replay.dpa_ops", receipt["route3_modules"])
+        self.assertIn("deepmd_musa_replay.dpa_ops:register", receipt["hooks"])
+
     def test_mount_never_imports_torch_without_a_runtime(self):
         code = """
 import sys

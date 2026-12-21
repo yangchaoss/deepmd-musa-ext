@@ -99,11 +99,16 @@ def _bind_operator_namespace(torch: Any, receipt: dict[str, Any]) -> None:
 
 
 def _bind_route3_operators(receipt: dict[str, Any]) -> None:
-    """Import Route-3 operator modules and call a registration hook if present."""
+    """Import Route-3 operator modules and register their ``deepmd::`` schemas.
+
+    ``deepmd_musa_replay.dpa_ops`` registers its operators as an import side
+    effect and intentionally exposes no hook, so the module only has to be
+    imported after the ``PrivateUse1`` library exists.
+    """
     names: list[str] = []
-    for module_name in ("musa_ops", "deepmd_musa_replay"):
+    for module_name in ("musa_ops", "deepmd_musa_replay", "deepmd_musa_replay.dpa_ops"):
         try:
-            module = __import__(module_name)
+            module = __import__(module_name, fromlist=["register_deepmd_ops"])
         except ModuleNotFoundError:
             continue
         names.append(module_name)
@@ -111,6 +116,8 @@ def _bind_route3_operators(receipt: dict[str, Any]) -> None:
         if callable(register):
             register()
             receipt["hooks"].append(f"{module_name}:register_deepmd_ops")
+        elif module_name.endswith(".dpa_ops"):
+            receipt["hooks"].append(f"{module_name}:register")
     receipt["route3_modules"] = names
 
 
@@ -136,6 +143,21 @@ def _bind_export_adapters(receipt: dict[str, Any]) -> None:
             continue
         active.append(name)
     receipt["export_adapters"] = active
+
+
+def _bind_general_muon(receipt: dict[str, Any]) -> None:
+    """Route the host rectangular ``HybridMuon`` bucket to Route 3 when available."""
+    from . import muon_hook
+
+    try:
+        live = muon_hook.install(receipt)
+    except Exception as exc:  # noqa: BLE001 - the host keeps its eager path
+        receipt["general_muon"] = False
+        receipt["general_muon_error"] = f"{type(exc).__name__}: {exc}"
+        return
+    if not live:
+        receipt["general_muon"] = False
+        receipt["general_muon_reason"] = muon_hook.stats()["reason"]
 
 
 def _publish_host_device(torch: Any, local_rank: int, receipt: dict[str, Any]) -> None:
@@ -168,6 +190,7 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     _bind_operator_namespace(torch, receipt)
     _bind_route3_operators(receipt)
     _bind_export_adapters(receipt)
+    _bind_general_muon(receipt)
     _publish_host_device(torch, local_rank, receipt)
 
 
