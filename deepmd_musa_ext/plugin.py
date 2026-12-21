@@ -154,6 +154,26 @@ def _publish_host_device(torch: Any, local_rank: int, receipt: dict[str, Any]) -
     receipt["host_device"] = str(getattr(host_env, "DEVICE", f"musa:{local_rank}"))
 
 
+def _install_dpa4_so2_train(receipt: dict[str, Any]) -> None:
+    """Install the MUSA Triton DPA4 value path when the host is present.
+
+    Optional accelerator: an absent or partial host records its reason in the
+    receipt without failing the device bind.
+    """
+    try:
+        from . import dpa4_so2_train
+    except Exception as exc:  # noqa: BLE001 - optional accelerator
+        receipt["dpa4_so2_train"] = f"import failed: {type(exc).__name__}: {exc}"
+        return
+    try:
+        receipt["dpa4_so2_train"] = dpa4_so2_train.install()
+    except Exception as exc:  # noqa: BLE001 - optional accelerator
+        receipt["dpa4_so2_train"] = {
+            "installed": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+
+
 def _bind_musa(receipt: dict[str, Any]) -> None:
     """Perform the one-time device/operator/export bind on a MUSA runtime."""
     local_rank = _local_rank()
@@ -169,6 +189,7 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     _bind_route3_operators(receipt)
     _bind_export_adapters(receipt)
     _publish_host_device(torch, local_rank, receipt)
+    _install_dpa4_so2_train(receipt)
 
 
 def mount() -> dict[str, Any]:
