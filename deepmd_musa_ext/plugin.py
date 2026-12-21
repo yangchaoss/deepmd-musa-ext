@@ -160,6 +160,28 @@ def _bind_general_muon(receipt: dict[str, Any]) -> None:
         receipt["general_muon_reason"] = muon_hook.stats()["reason"]
 
 
+def _bind_forward_graph(torch: Any, receipt: dict[str, Any]) -> None:
+    """Declare the host forward as fail-closed against static-bucket capture.
+
+    A capture needs the model forward to run on the capture stream.  The host's
+    ``ModelWrapper.forward`` computes its force with ``torch.autograd.grad``:
+    ``no_grad`` capture raises "does not require grad" and a grad-live capture
+    fails the MUDNN ``FillOp`` inside the stream, so the graph stays idle and the
+    receipt says why instead of naming a hook that can never replay.
+    """
+    try:
+        import deepmd.pt_expt.train.wrapper  # noqa: F401 - the host forward module
+    except Exception as exc:  # noqa: BLE001 - an unknown host keeps its eager forward
+        receipt["musagraph"] = False
+        receipt["musagraph_reason"] = f"{type(exc).__name__}: {exc}"
+        return
+    receipt["musagraph"] = False
+    receipt["musagraph_reason"] = (
+        "host forward force uses torch.autograd.grad; capture is refused "
+        "(no_grad: no grad_fn; grad-live: MUDNN FillOp)"
+    )
+
+
 def _publish_host_device(torch: Any, local_rank: int, receipt: dict[str, Any]) -> None:
     """Make the auto-detected MUSA device the host default when it is still CPU."""
     if os.environ.get("DEVICE"):
@@ -191,6 +213,7 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     _bind_route3_operators(receipt)
     _bind_export_adapters(receipt)
     _bind_general_muon(receipt)
+    _bind_forward_graph(torch, receipt)
     _publish_host_device(torch, local_rank, receipt)
 
 

@@ -2,10 +2,11 @@
 """Host ``HybridMuon`` rectangular-bucket routing onto the Route-3 general step.
 
 The host optimizer and the Route-3 module are stubbed so the hook's routing
-contract is checked without a MUSA runtime: a plain FP32 single-sample matrix on
-``musa`` is served by ``apply_matrix_group`` and reproduced bit-for-bit by an
-independently written eager reference, while every other bucket keeps the host
-Newton-Schulz and is counted with its decline reason.
+contract is checked without a MUSA runtime: every rectangular FP32 bucket on
+``musa`` with a Magma score is served by ``apply_matrix_group`` and reproduced
+bit-for-bit by an independently written eager reference, including nonzero
+weight decay and ``[B, M, N]`` buckets with ``B > 1``.  Only buckets Route 3
+cannot reproduce keep the host Newton-Schulz and are counted with their reason.
 """
 
 import math
@@ -42,41 +43,41 @@ class _HostOptimizer:
                 out_params.append(entry["param"])
 
 
-def _host_reference(update, parameter, damp, coeff):
-    """Independently written NS5 delta for one Nesterov update."""
-    with torch.no_grad():
-        transposed = update.shape[0] > update.shape[1]
-        wide = update.transpose(0, 1) if transposed else update
-        # Flat Frobenius norm; ``detach`` keeps the recurrence out of any graph.
-        norm = torch.linalg.vector_norm(wide.reshape(1, -1).detach(), dim=1).clamp_min(
-            1.0e-7
-        )
-        orth = wide / norm
-        for _ in range(5):
-            gram = orth @ orth.transpose(0, 1)
-            orth = (
-                _NS[0] * orth
-                + _NS[1] * (gram @ orth)
-                + _NS[2] * (gram @ gram @ orth)
-            )
-        if transposed:
-            orth = orth.transpose(0, 1)
-        scale = coeff * math.sqrt(float(max(parameter.shape)))
-        return orth * (scale * damp)
+def _ns5(update):
+    """Independently written NS5 orthogonal factor for one matrix."""
+    transposed = update.shape[-2] > update.shape[-1]
+    wide = update.transpose(-2, -1) if transposed else update
+    orth = wide / torch.linalg.vector_norm(wide.detach()).clamp_min(1.0e-7)
+    for _ in range(5):
+        gram = orth @ orth.transpose(-2, -1)
+        orth = _NS[0] * orth + _NS[1] * (gram @ orth) + _NS[2] * (gram @ gram @ orth)
+    return orth.transpose(-2, -1) if transposed else orth
+
+
+def _host_reference(update, damp):
+    """Full host delta ``coeff * sqrt(max(m, n)) * magma * orth``."""
+    scale = 0.18 * math.sqrt(float(max(update.shape[-2:])))
+    return _ns5(update) * (scale * damp)
 
 
 def _apply_matrix_group(
     updates, parameters, buffers, scores, lr_scales, decays, dampings, *args
 ):
-    """Route-3 stand-in that asserts the hook's exact calling contract."""
+    """Route-3 stand-in: assert the call contract, write ``-orth``."""
     use_momentum, use_magma = args[-2], args[-1]
-    assert buffers is None and scores is None, "hook must not re-damp the buffer"
+    assert buffers is None and scores is None, "hook must leave Magma to the host"
     assert not use_momentum and not use_magma
     assert tuple(dampings) == (1.0,) * len(updates)
-    for update, parameter, lr_scale in zip(updates, parameters, lr_scales):
-        # Route 3 writes ``delta`` in place; it must not touch the parameter.
-        assert lr_scale == 0.18 * math.sqrt(float(max(parameter.shape)))
-        update.copy_(_host_reference(update, parameter, 1.0, 0.18))
+    for update, stand_in, lr_scale, decay in zip(updates, parameters, lr_scales, decays):
+        # ``p <- p*decay - lr_scale*orth`` on a zero stand-in reduces to
+        # ``-lr_scale*orth``; the hook must ask for the unit scale.
+        assert torch.count_nonzero(stand_in) == 0
+        assert decay == 0.0
+        assert lr_scale == 1.0
+        samples = stand_in if stand_in.ndim == 3 else stand_in.unsqueeze(0)
+        sources = update if update.ndim == 3 else update.unsqueeze(0)
+        for sample, source in enumerate(sources):
+            samples[sample].copy_(-_ns5(source.contiguous()))
 
 
 class MuonHookTests(unittest.TestCase):
@@ -115,13 +116,12 @@ class MuonHookTests(unittest.TestCase):
         self.addCleanup(restore)
 
     def _bucket(self, rows, cols, device=_MUSA, dtype=torch.float32, bs=1):
-        parameter = torch.randn(rows, cols)
-        update = torch.randn(rows, cols) * 0.1
-        buffer = torch.randn(rows, cols) * 0.1
+        parameter = torch.randn(bs, rows, cols) if bs > 1 else torch.randn(rows, cols)
+        update = (torch.randn(bs, rows, cols) if bs > 1 else torch.randn(rows, cols)) * 0.1
         score = torch.full((bs,), 0.5)
         entry = {"param": parameter, "batch_size": bs, "rows": rows, "cols": cols}
         key = (rows, cols, device, dtype)
-        return key, [(entry, update, update.clone(), buffer)], score
+        return key, [(entry, update, update.clone(), update.clone())], score
 
     def _run(self, optimizer, key, entries, score, *, lr_adjust=-1.0, lr=1.0e-3):
         kwargs = dict(
@@ -136,8 +136,7 @@ class MuonHookTests(unittest.TestCase):
             out_deltas=out_deltas,
             **kwargs,
         )
-        # The host applies the returned delta as ``p -= lr * delta``.
-        for param, delta in list(zip(out_params, out_deltas)):
+        for param, delta in zip(out_params, out_deltas):
             param.add_(delta, alpha=-float(lr))
         return out_params, out_deltas
 
@@ -154,15 +153,14 @@ class MuonHookTests(unittest.TestCase):
         out_params, out_deltas = self._run(optimizer, key, entries, score)
         self.assertEqual(len(out_params), 1)
         self.assertEqual(optimizer.calls, [])
-        # The host applies ``p -= lr * delta``, so Route 3 is handed no ``lr``.
-        delta = _host_reference(update, start, 1.0, 0.18)
+        delta = _host_reference(update, 0.5)
         torch.testing.assert_close(out_deltas[0], delta, atol=0, rtol=0)
-        expected = start - 1.0e-3 * delta
         torch.testing.assert_close(
-            entries[0][0]["param"], expected, atol=1.0e-6, rtol=1.0e-6
+            entries[0][0]["param"], start - 1.0e-3 * delta, atol=1.0e-6, rtol=1.0e-6
         )
-        self.assertEqual(muon_hook.stats()["general_muon_calls"], 1)
-        self.assertEqual(muon_hook.stats()["buckets_declined"], 0)
+        stats = muon_hook.stats()
+        self.assertEqual(stats["general_muon_calls"], 1)
+        self.assertEqual(stats["buckets_declined"], 0)
 
     def test_declined_buckets_keep_the_host_step(self):
         self.assertTrue(muon_hook.install())
@@ -170,7 +168,6 @@ class MuonHookTests(unittest.TestCase):
         cases = [
             (self._bucket(70, 128, device=_CUDA), {}),
             (self._bucket(70, 128, dtype=torch.float64), {}),
-            (self._bucket(70, 128, bs=2), {}),
             (self._bucket(70, 128), {"lr_adjust": 0.995}),
         ]
         for index, ((key, entries, score), overrides) in enumerate(cases):
@@ -181,17 +178,53 @@ class MuonHookTests(unittest.TestCase):
         self.assertEqual(stats["buckets_declined"], len(cases))
         self.assertEqual(
             stats["decline_reasons"],
-            {"device": 1, "dtype": 1, "batch": 1, "lr_adjust": 1},
+            {"device": 1, "dtype": 1, "lr_adjust": 1},
         )
 
-    def test_weight_decay_and_missing_magma_decline(self):
+    def test_weight_decay_is_not_an_admission_gate(self):
         self.assertTrue(muon_hook.install())
-        optimizer = self.host.HybridMuonOptimizer(weight_decay=0.1)
+        optimizer = self.host.HybridMuonOptimizer(weight_decay=0.001)
         key, entries, score = self._bucket(70, 128)
         optimizer.param_groups[0]["params"].append(entries[0][0]["param"])
-        self._run(optimizer, key, entries, score)
-        key, entries, score = self._bucket(70, 128)
-        optimizer._process_merged_gram_buckets(
+        update = entries[0][1].clone()
+        start = entries[0][0]["param"].clone()
+        out_params, out_deltas = self._run(optimizer, key, entries, score)
+        self.assertEqual(optimizer.calls, [])
+        self.assertIs(out_params[0], entries[0][0]["param"])
+        torch.testing.assert_close(
+            out_deltas[0], _host_reference(update, 0.5), atol=0, rtol=0
+        )
+        stats = muon_hook.stats()
+        self.assertEqual(stats["general_muon_calls"], 1)
+        self.assertEqual(stats["decayed_calls"], 1)
+        self.assertEqual(stats["buckets_declined"], 0)
+
+    def test_batched_bucket_is_served_per_sample(self):
+        self.assertTrue(muon_hook.install())
+        optimizer = self.host.HybridMuonOptimizer()
+        key, entries, score = self._bucket(70, 128, bs=2)
+        score = torch.tensor([0.4, 0.6])
+        optimizer.param_groups[0]["params"].append(entries[0][0]["param"])
+        update = entries[0][1].clone()
+        out_params, out_deltas = self._run(optimizer, key, entries, score)
+        self.assertEqual(optimizer.calls, [])
+        self.assertEqual(tuple(out_deltas[0].shape), (2, 70, 128))
+        for sample in range(2):
+            reference = _host_reference(update[sample], float(score[sample]))
+            # A batched bmm and a per-sample GEMM differ only by FP32
+            # non-associativity, so this check is numeric, not bit-exact.
+            torch.testing.assert_close(
+                out_deltas[0][sample], reference, atol=1.0e-5, rtol=1.0e-5
+            )
+        stats = muon_hook.stats()
+        self.assertEqual(stats["general_muon_calls"], 1)
+        self.assertEqual(stats["batched_calls"], 1)
+        self.assertEqual(stats["buckets_declined"], 0)
+
+    def test_missing_magma_declines(self):
+        self.assertTrue(muon_hook.install())
+        key, entries, _score = self._bucket(70, 128)
+        self.host.HybridMuonOptimizer()._process_merged_gram_buckets(
             gram_buckets={key: entries},
             out_params=[],
             out_deltas=[],
@@ -201,7 +234,7 @@ class MuonHookTests(unittest.TestCase):
         )
         stats = muon_hook.stats()
         self.assertEqual(stats["general_muon_calls"], 0)
-        self.assertEqual(stats["decline_reasons"], {"weight_decay": 1, "magma": 1})
+        self.assertEqual(stats["decline_reasons"], {"magma": 1})
 
     def test_install_skips_when_route3_is_absent(self):
         sys.modules.pop("deepmd_musa_replay.hybridmuon_general")

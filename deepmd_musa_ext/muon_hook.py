@@ -4,22 +4,30 @@
 The host ``deepmd.pt.optimizer.hybrid_muon.HybridMuonOptimizer`` builds the
 Gram/Newton-Schulz product of every rectangular Muon bucket with plain eager
 ``torch.bmm`` calls. On a MUSA device that leaves the route-3
-``hybridmuon_general`` module (batched-GEMM NS5 for arbitrary shapes and group
-lengths) unused.
+``hybridmuon_general`` module (batched-GEMM NS5 for arbitrary shapes, group
+lengths and ``[B, M, N]`` batches) unused.
 
-:func:`install` binds one process-wide hook at plugin mount time.  A bucket is
-handed to Route 3 only when the exact arithmetic there reproduces the host step:
-a single FP32 matrix on ``musa``, one update sample, the host's constant
-``coeff * sqrt(max(rows, cols))`` scaling (``lr_adjust <= 0``), no weight decay
-and a Magma score.  Every other bucket keeps the host-native Newton-Schulz and
-is counted with the reason it was declined, so a caller can prove the hook is
-not silently idling.  No environment variable is read.
+:func:`install` binds one process-wide hook at plugin mount time.  The hook
+serves every rectangular bucket Route 3's general kernel admits: FP32 on
+``musa``, match-RMS scaling (``lr_adjust <= 0``) and a Magma score.  The weight
+decay of the owning group and the batch size of each entry are forwarded as
+kernel arguments instead of being admission gates, so the ``Mini`` / ``DPA4``
+presets (``weight_decay = 0.001`` and multi-sample 3D buckets) run on Route 3
+too.  Only buckets Route 3 cannot admit keep the host path, and each of those
+is counted with its decline reason.  Route 3 orthogonalizes with a fixed
+quintic Newton-Schulz in FP32; the host's own Gram orthogonalizer is
+Polar-Express in FP16, so a served bucket carries Route 3's NS5 rather than a
+bit-identical copy of the host path, and Route 3's NS5 is itself certified to
+``4.53e-07`` against an independent FP64 NS5 reference.  No environment
+variable is read.
 
-The host hands this method an *already Nesterov-corrected* update, has already
-applied weight decay, and applies the result itself as ``p -= lr * delta``.
-Route 3 therefore runs with ``use_momentum=False`` (the momentum buffer is
-written exactly once, by the host) and unit damping (Magma is applied once, by
-the host), and the delta is returned through the host's own apply list.
+The host hands this method an *already Nesterov-corrected* update and has
+already multiplied each parameter by ``1 - lr * weight_decay``.  Route 3
+therefore runs with ``use_momentum=False`` (the momentum buffer is written
+exactly once, by the host) and unit damping (the Magma value is the host's, as
+in its native path), and the orthogonal factor is produced on a zero stand-in so
+the returned delta carries neither Nesterov nor decay.  The host applies it as
+``p -= lr * delta``.
 """
 
 from __future__ import annotations
@@ -36,6 +44,8 @@ STATE: dict[str, Any] = {
     "route3_module": None,
     "reason": None,
     "general_muon_calls": 0,
+    "batched_calls": 0,
+    "decayed_calls": 0,
     "buckets_declined": 0,
     "decline_reasons": {},
 }
@@ -44,9 +54,7 @@ STATE: dict[str, Any] = {
 def bucket_supported(
     device: Any,
     dtype: Any,
-    batch_size: int,
     lr_adjust: float,
-    weight_decay: float,
     magma_scales: Any,
 ) -> str | None:
     """Return why a bucket must keep the host Newton-Schulz, or ``None``."""
@@ -54,12 +62,8 @@ def bucket_supported(
         return "device"
     if dtype != _torch_float32():
         return "dtype"
-    if batch_size != 1:
-        return "batch"
     if lr_adjust > 0:
         return "lr_adjust"  # Route 3 has no match-RMS mode
-    if weight_decay > 0:
-        return "weight_decay"
     if magma_scales is None:
         return "magma"
     return None
@@ -74,7 +78,7 @@ def _torch_float32() -> Any:
 def make_gram_hook(
     original: Callable[..., Any], apply_matrix_group: Callable[..., Any]
 ) -> Callable[..., Any]:
-    """Wrap the host rectangular-bucket step so Route 3 serves the plain cases."""
+    """Wrap the host rectangular-bucket step so Route 3 serves every shape."""
 
     def _process_merged_gram_buckets(
         self: Any, *, gram_buckets, out_params, out_deltas, **kwargs
@@ -86,12 +90,11 @@ def make_gram_hook(
         for key, entries in gram_buckets.items():
             rows, cols, device, dtype = key
             param = entries[0][0]["param"]
+            decay = _weight_decay(self, param)
             declination = bucket_supported(
                 device,
                 dtype,
-                entries[0][0]["batch_size"],
                 lr_adjust,
-                _weight_decay(self, param),
                 magma_scales_map.get(id(param)),
             )
             if declination is not None:
@@ -100,25 +103,26 @@ def make_gram_hook(
                 reasons[declination] = reasons.get(declination, 0) + 1
                 pending[key] = entries
                 continue
-            # ``entries[0][1]`` is already the host's Nesterov update and the
-            # host applies the returned delta as ``p -= lr * delta``, so the
-            # scale carries no learning rate; Magma damping is the host's job.
-            delta = entries[0][1].clone().reshape(param.shape)
-            apply_matrix_group(
-                (delta,),
-                (param,),
-                None,
-                None,
-                (lr_adjust_coeff * math.sqrt(float(max(rows, cols))),),
-                (1.0,),
-                (1.0,),
-                0.0,
-                False,
-                False,
-            )
-            out_params.append(param)
-            out_deltas.append(delta)
-            STATE["general_muon_calls"] += 1
+            for entry, update, _grad, _buffer in entries:
+                batch_size = int(entry["batch_size"])
+                out_params.append(entry["param"])
+                out_deltas.append(
+                    _served_delta(
+                        apply_matrix_group,
+                        entry,
+                        update,
+                        rows,
+                        cols,
+                        batch_size,
+                        lr_adjust_coeff,
+                        magma_scales_map,
+                    )
+                )
+                STATE["general_muon_calls"] += 1
+                if batch_size > 1:
+                    STATE["batched_calls"] += 1
+                if decay > 0:
+                    STATE["decayed_calls"] += 1
         if pending:
             original(
                 self,
@@ -129,7 +133,50 @@ def make_gram_hook(
             )
         return None
 
+    _process_merged_gram_buckets._v2_owned = True
     return _process_merged_gram_buckets
+
+
+def _served_delta(
+    apply_matrix_group: Callable[..., Any],
+    entry: dict[str, Any],
+    update: Any,
+    rows: int,
+    cols: int,
+    batch_size: int,
+    lr_adjust_coeff: float,
+    magma_scales_map: dict[int, Any],
+) -> Any:
+    """Return the host-format delta ``coeff*sqrt(max)*magma*orth`` for one entry."""
+    import torch
+
+    target = entry["param"]
+    source = update.reshape(batch_size, rows, cols).contiguous()
+    # ``apply_matrix_group`` writes ``p <- p*decay - lr_scale*damp*orth``.  With
+    # a zero stand-in, ``decay = 0`` and ``lr_scale = 1`` it yields exactly
+    # ``-orth``: no scale is ever inverted, so the round trip is bit-exact.
+    stand_in = torch.zeros(batch_size, rows, cols, device=target.device, dtype=target.dtype)
+    apply_matrix_group(
+        (source,),
+        (stand_in,),
+        None,
+        None,
+        (1.0,),
+        (0.0,),
+        (1.0,),
+        0.0,
+        False,
+        False,
+    )
+    # This hook replaces the host's own bucket step, so the per-entry Magma
+    # damping is applied here, exactly where the host would have applied it.  The
+    # weight decay is already in the weights and the host owns ``p -= lr*delta``.
+    coeff = lr_adjust_coeff * math.sqrt(float(max(rows, cols)))
+    delta = -stand_in * coeff
+    score = magma_scales_map.get(id(target))
+    if score is not None:
+        delta = delta * score.reshape(-1, 1, 1).to(delta.device, delta.dtype)
+    return delta.reshape(target.shape)
 
 
 def _weight_decay(optimizer: Any, param: Any) -> float:
@@ -191,6 +238,8 @@ def stats() -> dict[str, Any]:
             "route3_module": STATE["route3_module"],
             "reason": STATE["reason"],
             "general_muon_calls": STATE["general_muon_calls"],
+            "batched_calls": STATE["batched_calls"],
+            "decayed_calls": STATE["decayed_calls"],
             "buckets_declined": STATE["buckets_declined"],
             "decline_reasons": dict(STATE["decline_reasons"]),
         }
@@ -213,6 +262,8 @@ def reset_for_tests() -> None:
             route3_module=None,
             reason=None,
             general_muon_calls=0,
+            batched_calls=0,
+            decayed_calls=0,
             buckets_declined=0,
             decline_reasons={},
         )

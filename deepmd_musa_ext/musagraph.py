@@ -36,8 +36,9 @@ class MusaGraphRunner:
         if self.device_type == "musa":
             import torch
 
-            if hasattr(torch.musa, "MUSAGraph"):
-                return torch.musa.MUSAGraph
+            musa = getattr(torch, "musa", None)
+            if musa is not None and hasattr(musa, "MUSAGraph"):
+                return musa.MUSAGraph
         if self.device_type == "cuda":
             import torch
 
