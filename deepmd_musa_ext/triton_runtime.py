@@ -16,7 +16,8 @@ from typing import Any
 LOGGER = logging.getLogger(__name__)
 _HOST = "deepmd.pt_expt.kernels.utils"
 _CONTRACT = ("register_dispatch_key", "register_default_triton_levels")
-MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 3, 1
+# Wave A keeps Triton levels at (0, 0) until Wave B closes fp64 where/validation/bwd2 gates.
+MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 0, 0
 _INSTALLED: dict[str, Any] = {}
 
 

@@ -40,10 +40,10 @@ class TritonRuntimeTests(unittest.TestCase):
         second = self._install(host)
         self.assertTrue(first["installed"])
         self.assertEqual(first["dispatch_key"], "PrivateUse1")
-        self.assertEqual(first["infer"], 3)
-        self.assertEqual(first["train"], 1)
+        self.assertEqual(first["infer"], 0)
+        self.assertEqual(first["train"], 0)
         self.assertEqual(
-            host.calls, [("dispatch_key", "musa", "PrivateUse1"), ("levels", "musa", 3, 1)]
+            host.calls, [("dispatch_key", "musa", "PrivateUse1"), ("levels", "musa", 0, 0)]
         )
         self.assertEqual(second, first)
         self.assertEqual(
