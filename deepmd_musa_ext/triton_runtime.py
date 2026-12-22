@@ -15,7 +15,19 @@ from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 _HOST = "deepmd.pt_expt.kernels.utils"
-_CONTRACT = ("register_dispatch_key", "register_default_triton_levels")
+_CONTRACT = (
+    "register_dispatch_key",
+    "register_default_triton_levels",
+    "register_triton_order_cap",
+)
+MUSA_ORDER_CAPS = {
+    "sezm_triton::rotate_back": 0,
+    "sezm_triton::rotate_to_local_block": 1,
+    "sezm_triton::rotate_back_block": 1,
+    "sezm_triton::rotate_back_block_so2": 1,
+    "sezm_triton::flash_atten_aggregate": 1,
+    "sezm_triton::so2_rotate_mix": 1,
+}
 # Wave A keeps Triton levels at (0, 0) until Wave B closes fp64 where/validation/bwd2 gates.
 MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 0, 0
 _INSTALLED: dict[str, Any] = {}
@@ -45,6 +57,7 @@ def install(device_type: str, dispatch_key: str) -> dict[str, Any]:
             module.register_default_triton_levels(
                 device_type, infer=MUSA_INFER_LEVEL, train=MUSA_TRAIN_LEVEL
             )
+            module.register_triton_order_cap(device_type, MUSA_ORDER_CAPS)
         except Exception as exc:  # noqa: BLE001 - never break the host import
             reason = f"host rejected the MUSA defaults: {type(exc).__name__}: {exc}"
         else:

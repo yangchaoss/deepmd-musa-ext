@@ -23,6 +23,9 @@ class _Host(types.ModuleType):
     def register_default_triton_levels(self, device_type, *, infer=0, train=0):
         self.calls.append(("levels", device_type, infer, train))
 
+    def register_triton_order_cap(self, device_type, caps):
+        self.calls.append(("order_caps", device_type, caps))
+
 
 class TritonRuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -43,7 +46,12 @@ class TritonRuntimeTests(unittest.TestCase):
         self.assertEqual(first["infer"], 0)
         self.assertEqual(first["train"], 0)
         self.assertEqual(
-            host.calls, [("dispatch_key", "musa", "PrivateUse1"), ("levels", "musa", 0, 0)]
+            host.calls,
+            [
+                ("dispatch_key", "musa", "PrivateUse1"),
+                ("levels", "musa", 0, 0),
+                ("order_caps", "musa", triton_runtime.MUSA_ORDER_CAPS),
+            ],
         )
         self.assertEqual(second, first)
         self.assertEqual(
@@ -56,6 +64,7 @@ class TritonRuntimeTests(unittest.TestCase):
             receipt = triton_runtime.install("musa", "PrivateUse1")
         self.assertFalse(receipt["installed"])
         self.assertIn("register_dispatch_key", receipt["reason"])
+        self.assertIn("register_triton_order_cap", receipt["reason"])
         self.assertIsNone(receipt["infer"])
         self.assertIsNone(receipt["train"])
 
