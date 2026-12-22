@@ -15,22 +15,43 @@ from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 _HOST = "deepmd.pt_expt.kernels.utils"
-_CONTRACT = ("register_dispatch_key", "register_default_triton_levels")
+_TRITON_DEVICE = "deepmd.pt_expt.kernels.triton.device"
+_HOST_CONTRACT = ("register_dispatch_key", "register_default_triton_levels")
+_DEVICE_CONTRACT = ("register_triton_order_cap",)
+MUSA_ORDER_CAPS = {
+    "sezm_triton::rotate_back": 0,
+    "sezm_triton::rotate_to_local_block": 1,
+    "sezm_triton::rotate_back_block": 1,
+    "sezm_triton::rotate_back_block_so2": 1,
+    "sezm_triton::flash_atten_aggregate": 1,
+    "sezm_triton::so2_rotate_mix": 1,
+}
 # Wave A keeps Triton levels at (0, 0) until Wave B closes fp64 where/validation/bwd2 gates.
 MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 0, 0
 _INSTALLED: dict[str, Any] = {}
 
 
-def _load_host():
-    """Import the host module or return a fail-closed ``(None, reason)``."""
+def _load_module(name: str, contract: tuple[str, ...]):
+    """Import one host module or return a fail-closed ``(None, reason)``."""
     try:
-        module = importlib.import_module(_HOST)
+        module = importlib.import_module(name)
     except Exception as exc:  # noqa: BLE001 - host absent or partially initialised
-        return None, f"{_HOST} is unavailable: {type(exc).__name__}: {exc}"
-    missing = [n for n in _CONTRACT if not callable(getattr(module, n, None))]
+        return None, f"{name} is unavailable: {type(exc).__name__}: {exc}"
+    missing = [fn for fn in contract if not callable(getattr(module, fn, None))]
     if missing:
-        return None, f"deepmd-kit lacks {' and '.join(missing)} in {_HOST}"
+        return None, f"deepmd-kit lacks {' and '.join(missing)} in {name}"
     return module, ""
+
+
+def _load_host():
+    """Import host utils + triton device modules or return fail-closed reason."""
+    host_mod, reason = _load_module(_HOST, _HOST_CONTRACT)
+    if host_mod is None:
+        return None, None, reason
+    dev_mod, reason = _load_module(_TRITON_DEVICE, _DEVICE_CONTRACT)
+    if dev_mod is None:
+        return None, None, reason
+    return host_mod, dev_mod, ""
 
 
 def install(device_type: str, dispatch_key: str) -> dict[str, Any]:
@@ -38,13 +59,14 @@ def install(device_type: str, dispatch_key: str) -> dict[str, Any]:
     if _INSTALLED:
         return dict(_INSTALLED)
     receipt = dict(installed=False, reason=None, dispatch_key=dispatch_key, infer=None, train=None)
-    module, reason = _load_host()
-    if module is not None:
+    host_mod, dev_mod, reason = _load_host()
+    if host_mod is not None and dev_mod is not None:
         try:
-            module.register_dispatch_key(device_type, dispatch_key)
-            module.register_default_triton_levels(
+            host_mod.register_dispatch_key(device_type, dispatch_key)
+            host_mod.register_default_triton_levels(
                 device_type, infer=MUSA_INFER_LEVEL, train=MUSA_TRAIN_LEVEL
             )
+            dev_mod.register_triton_order_cap(device_type, MUSA_ORDER_CAPS)
         except Exception as exc:  # noqa: BLE001 - never break the host import
             reason = f"host rejected the MUSA defaults: {type(exc).__name__}: {exc}"
         else:
