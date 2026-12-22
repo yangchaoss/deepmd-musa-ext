@@ -20,7 +20,8 @@ The bind is process-local, idempotent and performed once:
 No environment variable is required.  ``DP_DEVICE_PROVIDER`` stays a
 backward-compatible override: ``musa`` requires the MUSA runtime and fails
 closed when it is missing, while ``off``/``cpu``/``cuda`` opts out of the
-automatic bind.
+automatic bind.  The MUSA Triton runtime defaults are applied at mount through
+:mod:`deepmd_musa_ext.triton_runtime`.
 """
 
 from __future__ import annotations
@@ -86,8 +87,8 @@ def _import_torch_musa() -> Any:
     return torch
 
 
-def _bind_operator_namespace(torch: Any, receipt: dict[str, Any]) -> None:
-    """Attach the shared ``deepmd::`` operator namespace to MUSA dispatch.
+def _bind_operator_namespace(torch: Any, receipt: dict[str, Any]) -> Any:
+    """Create the single ``PrivateUse1`` implementation library for ``deepmd::``.
 
     Route-3 kernels register their schemas as ``deepmd::*`` custom ops; holding
     a ``PrivateUse1`` implementation library for the namespace makes the PyTorch
@@ -96,22 +97,29 @@ def _bind_operator_namespace(torch: Any, receipt: dict[str, Any]) -> None:
     library = torch.library.Library("deepmd", "IMPL", "PrivateUse1")
     _LIBRARIES.append(library)
     receipt["hooks"].append("torch.library:deepmd@PrivateUse1")
+    return library
 
 
-def _bind_route3_operators(receipt: dict[str, Any]) -> None:
-    """Import Route-3 operator modules and call a registration hook if present."""
+def _bind_route3_operators(receipt: dict[str, Any], library: Any) -> None:
+    """Bind the Route-3 kernels once per operator name as ``PrivateUse1``."""
     names: list[str] = []
+    table: dict[str, Any] = {}
     for module_name in ("musa_ops", "deepmd_musa_replay"):
         try:
-            module = __import__(module_name)
+            register = getattr(__import__(module_name), "register_deepmd_ops", None)
         except ModuleNotFoundError:
             continue
         names.append(module_name)
-        register = getattr(module, "register_deepmd_ops", None)
-        if callable(register):
-            register()
-            receipt["hooks"].append(f"{module_name}:register_deepmd_ops")
+        for op_name, impl in (register(library) if callable(register) else {}).items():
+            if callable(impl):
+                table.setdefault(op_name, impl)
     receipt["route3_modules"] = names
+    for op_name, impl in table.items() if library is not None else ():
+        try:
+            library.impl(op_name, impl, "PrivateUse1")
+        except Exception as exc:  # noqa: BLE001 - one bad op must not abort the bind
+            receipt.setdefault("route3_errors", {})[op_name] = f"{type(exc).__name__}: {exc}"
+    receipt["route3_ops"] = sorted(set(table) - set(receipt.get("route3_errors", {})))
 
 
 def _bind_export_adapters(receipt: dict[str, Any]) -> None:
@@ -154,6 +162,13 @@ def _publish_host_device(torch: Any, local_rank: int, receipt: dict[str, Any]) -
     receipt["host_device"] = str(getattr(host_env, "DEVICE", f"musa:{local_rank}"))
 
 
+def _install_triton_runtime(receipt: dict[str, Any]) -> None:
+    """Apply the zero-environment MUSA Triton runtime defaults."""
+    from . import triton_runtime
+
+    receipt["triton_runtime"] = triton_runtime.install("musa", receipt["dispatch_key"])
+
+
 def _bind_musa(receipt: dict[str, Any]) -> None:
     """Perform the one-time device/operator/export bind on a MUSA runtime."""
     local_rank = _local_rank()
@@ -165,10 +180,11 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     receipt["privateuse1"] = torch._C._get_privateuse1_backend_name()
     receipt["device"] = f"musa:{local_rank}"
     receipt["hooks"].append("device_context")
-    _bind_operator_namespace(torch, receipt)
-    _bind_route3_operators(receipt)
-    _bind_export_adapters(receipt)
+    library = _bind_operator_namespace(torch, receipt)
+    _bind_route3_operators(receipt, library)
     _publish_host_device(torch, local_rank, receipt)
+    _install_triton_runtime(receipt)
+    _bind_export_adapters(receipt)
 
 
 def mount() -> dict[str, Any]:
