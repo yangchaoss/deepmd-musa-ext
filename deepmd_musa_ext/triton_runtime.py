@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Zero-environment MUSA Triton defaults for ``deepmd.pt_expt``.
+
+``install`` maps the MUSA device type onto ``PrivateUse1`` and registers its
+Triton levels through ``deepmd.pt_expt.kernels.utils``; an explicit
+``DP_TRITON_*`` variable still wins and a host without the registration
+contract fails closed instead of raising ``ImportError``.  No Triton
+environment variable is set and no NVIDIA tile-configuration table is reused.
+"""
+from __future__ import annotations
+
+import importlib
+import logging
+from typing import Any
+
+LOGGER = logging.getLogger(__name__)
+_HOST = "deepmd.pt_expt.kernels.utils"
+_CONTRACT = ("register_dispatch_key", "register_default_triton_levels")
+MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 3, 1
+_INSTALLED: dict[str, Any] = {}
+
+
+def _load_host():
+    """Import the host module or return a fail-closed ``(None, reason)``."""
+    try:
+        module = importlib.import_module(_HOST)
+    except Exception as exc:  # noqa: BLE001 - host absent or partially initialised
+        return None, f"{_HOST} is unavailable: {type(exc).__name__}: {exc}"
+    missing = [n for n in _CONTRACT if not callable(getattr(module, n, None))]
+    if missing:
+        return None, f"deepmd-kit lacks {' and '.join(missing)} in {_HOST}"
+    return module, ""
+
+
+def install(device_type: str, dispatch_key: str) -> dict[str, Any]:
+    """Register the MUSA dispatch key and Triton levels once per process."""
+    if _INSTALLED:
+        return dict(_INSTALLED)
+    receipt = dict(installed=False, reason=None, dispatch_key=dispatch_key, infer=None, train=None)
+    module, reason = _load_host()
+    if module is not None:
+        try:
+            module.register_dispatch_key(device_type, dispatch_key)
+            module.register_default_triton_levels(
+                device_type, infer=MUSA_INFER_LEVEL, train=MUSA_TRAIN_LEVEL
+            )
+        except Exception as exc:  # noqa: BLE001 - never break the host import
+            reason = f"host rejected the MUSA defaults: {type(exc).__name__}: {exc}"
+        else:
+            receipt.update(installed=True, infer=MUSA_INFER_LEVEL, train=MUSA_TRAIN_LEVEL)
+    if not receipt["installed"]:
+        receipt["reason"] = reason
+        LOGGER.warning("deepmd-musa-ext: MUSA Triton runtime disabled: %s", reason)
+    _INSTALLED.clear()
+    _INSTALLED.update(receipt)
+    return dict(receipt)

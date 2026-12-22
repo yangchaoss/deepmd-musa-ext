@@ -110,7 +110,13 @@ class MountTests(unittest.TestCase):
             "_publish_host_device",
             side_effect=lambda t, n, r: r.update(host_device="musa:0"),
         ), patch.object(
-            plugin, "_bind_route3_operators", side_effect=lambda r: r.update(route3_modules=[])
+            plugin,
+            "_install_triton_runtime",
+            side_effect=lambda r: r.update(triton_runtime={"installed": False}),
+        ), patch.object(
+            plugin,
+            "_bind_route3_operators",
+            side_effect=lambda r, lib=None: r.update(route3_modules=[]),
         ):
             plugin._bind_musa(receipt)
         self.assertEqual(torch.musa.set_calls, [0])
@@ -157,6 +163,87 @@ assert plugin.mount()["mounted"] is False
 assert 'torch' not in sys.modules and 'torch_musa' not in sys.modules
 """
         subprocess.run([sys.executable, "-S", "-c", code], check=True)
+
+
+class _FakeLibrary:
+    """Minimal ``torch.library.Library`` stand-in that rejects a double bind."""
+
+    def __init__(self):
+        self.impls = []
+
+    def impl(self, name, fn, dispatch):
+        if any(bound == name for bound, _, _ in self.impls):
+            raise RuntimeError(f"{name}: already registered")
+        self.impls.append((name, fn, dispatch))
+
+
+def _impl(*args, **kwargs):
+    return None
+
+
+class Route3BindingTests(unittest.TestCase):
+    def setUp(self):
+        plugin.reset_for_tests()
+        self.addCleanup(plugin.reset_for_tests)
+
+    def test_operator_namespace_returns_the_single_privateuse1_library(self):
+        torch = _FakeTorch()
+        torch.libraries.clear()
+        library = plugin._bind_operator_namespace(torch, {"hooks": []})
+        self.assertIs(library, torch.libraries[0])
+        self.assertEqual(library.namespace, "deepmd")
+        self.assertEqual(library.kind, "IMPL")
+        self.assertEqual(library.dispatch, "PrivateUse1")
+
+    def test_route3_modules_bind_each_operator_exactly_once(self):
+        table_a = {"hybridmuon_ns5_step": _impl, "v22_build_graph": _impl}
+        table_b = {"hybridmuon_ns5_step": _impl, "segment_reduce_csr": _impl}
+        musa_ops = ModuleType("musa_ops")
+        musa_ops.register_deepmd_ops = lambda library=None: dict(table_a)
+        replay = ModuleType("deepmd_musa_replay")
+        replay.register_deepmd_ops = lambda library=None: dict(table_b)
+        library = _FakeLibrary()
+        receipt = {}
+        with patch.dict(sys.modules, {"musa_ops": musa_ops, "deepmd_musa_replay": replay}):
+            plugin._bind_route3_operators(receipt, library)
+        self.assertEqual(receipt["route3_modules"], ["musa_ops", "deepmd_musa_replay"])
+        self.assertEqual(
+            receipt["route3_ops"],
+            ["hybridmuon_ns5_step", "segment_reduce_csr", "v22_build_graph"],
+        )
+        self.assertEqual(len(library.impls), 3)
+        names = [bound for bound, _, _ in library.impls]
+        self.assertEqual(names.count("hybridmuon_ns5_step"), 1)
+        self.assertEqual({dispatch for _, _, dispatch in library.impls}, {"PrivateUse1"})
+
+
+class OldHostTests(unittest.TestCase):
+    def setUp(self):
+        plugin.reset_for_tests()
+        self.addCleanup(plugin.reset_for_tests)
+        self.addCleanup(lambda: os.environ.pop("LOCAL_RANK", None))
+
+    def test_mount_on_old_host_skips_triton_runtime_without_import_error(self):
+        torch = _FakeTorch()
+        torch.libraries.clear()
+        old_host = ModuleType("deepmd.pt_expt.kernels.utils")
+        with patch.object(plugin, "_find_musa", return_value=True), patch.object(
+            plugin, "_import_torch_musa", return_value=torch
+        ), patch.object(
+            plugin, "_bind_route3_operators", side_effect=lambda r, lib=None: None
+        ), patch.object(
+            plugin, "_bind_export_adapters", side_effect=lambda r: r.update(export_adapters=[])
+        ), patch.object(
+            plugin,
+            "_publish_host_device",
+            side_effect=lambda t, n, r: r.update(host_device="musa:0"),
+        ), patch.dict(sys.modules, {"deepmd.pt_expt.kernels.utils": old_host}):
+            result = plugin.mount()
+        self.assertTrue(result["mounted"])
+        runtime = result["triton_runtime"]
+        self.assertFalse(runtime["installed"])
+        self.assertIn("register_dispatch_key", runtime["reason"])
+        self.assertEqual(runtime["dispatch_key"], "PrivateUse1")
 
 
 if __name__ == "__main__":
