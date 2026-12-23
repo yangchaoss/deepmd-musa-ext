@@ -40,7 +40,8 @@ class _FakeTorch:
     libraries = []
 
     def _library(self, namespace, kind, dispatch):
-        handle = SimpleNamespace(namespace=namespace, kind=kind, dispatch=dispatch)
+        handle = SimpleNamespace(namespace=namespace, kind=kind, dispatch=dispatch, impls=[])
+        handle.impl = lambda name, fn, key: handle.impls.append((name, fn, key))
         self.libraries.append(handle)
         return handle
 
@@ -215,6 +216,72 @@ class Route3BindingTests(unittest.TestCase):
         names = [bound for bound, _, _ in library.impls]
         self.assertEqual(names.count("hybridmuon_ns5_step"), 1)
         self.assertEqual({dispatch for _, _, dispatch in library.impls}, {"PrivateUse1"})
+
+    def test_graph_fitting_schema_fallback_and_registration(self):
+        names = ("graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient")
+        table = {name: _impl for name in names}
+        replay = ModuleType("deepmd_musa_replay")
+        replay.register_deepmd_ops = lambda library=None: table
+        musa_ops = ModuleType("musa_ops")
+        fitting = ModuleType("deepmd.pt_expt.kernels.graph_fitting")
+        deepmd = ModuleType("deepmd")
+        pt_expt = ModuleType("deepmd.pt_expt")
+        kernels = ModuleType("deepmd.pt_expt.kernels")
+        kernels.graph_fitting = fitting
+        fitting.ensure_schemas = lambda: True
+        fitting.ensure_registered = lambda: setattr(fitting, "registered", True)
+        fitting.op_available = lambda: all(
+            name in {bound for bound, _, key in torch.libraries[0].impls if key == "PrivateUse1"}
+            for name in names
+        )
+        torch = _FakeTorch()
+        torch.libraries.clear()
+        receipt = {"hooks": []}
+        with patch.dict(sys.modules, {"musa_ops": musa_ops, "deepmd_musa_replay": replay,
+                                     "deepmd": deepmd, "deepmd.pt_expt": pt_expt,
+                                     "deepmd.pt_expt.kernels": kernels,
+                                     "deepmd.pt_expt.kernels.graph_fitting": fitting}), \
+             patch.object(plugin, "_schema_missing", return_value=True), \
+             patch.object(plugin, "_import_torch_musa", return_value=torch), \
+             patch.object(plugin, "_publish_host_device", side_effect=lambda t, n, r: None), \
+             patch.object(plugin, "_install_triton_runtime", side_effect=lambda r: None), \
+             patch.object(plugin, "_bind_export_adapters", side_effect=lambda r: None):
+            plugin._bind_musa(receipt)
+        self.assertTrue(receipt["graph_fitting_schemas_defined"])
+        self.assertTrue(receipt["graph_fitting_registered"])
+        self.assertTrue(fitting.registered)
+        self.assertTrue(fitting.op_available())
+        self.assertEqual(len(plugin._LIBRARIES), 1)
+        self.assertEqual({name for name, _, _ in torch.libraries[0].impls}, set(names))
+
+    def test_graph_fitting_missing_schema_fallback_fails_closed(self):
+        replay = ModuleType("deepmd_musa_replay")
+        names = ("graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient")
+        replay.register_deepmd_ops = lambda library=None: {name: _impl for name in names}
+        fitting = ModuleType("deepmd.pt_expt.kernels.graph_fitting")
+        musa_ops = ModuleType("musa_ops")
+        library = _FakeLibrary()
+        receipt = {}
+        with patch.dict(sys.modules, {"musa_ops": musa_ops, "deepmd_musa_replay": replay,
+                                     "deepmd.pt_expt.kernels.graph_fitting": fitting}), \
+             patch.object(plugin, "_schema_missing", return_value=True):
+            with self.assertWarnsRegex(UserWarning, "schema fallback unavailable"):
+                plugin._bind_route3_operators(receipt, library)
+        self.assertFalse(receipt["graph_fitting_schemas_defined"])
+        self.assertFalse(set(names) & set(receipt["route3_ops"]))
+        self.assertEqual(library.impls, [])
+
+    def test_incomplete_graph_fitting_table_skips_schema_fallback(self):
+        replay = ModuleType("deepmd_musa_replay")
+        replay.register_deepmd_ops = lambda library=None: {"graph_fitting": _impl}
+        musa_ops = ModuleType("musa_ops")
+        library = _FakeLibrary()
+        receipt = {}
+        with patch.dict(sys.modules, {"musa_ops": musa_ops, "deepmd_musa_replay": replay}), \
+             patch.object(plugin, "_schema_missing", side_effect=AssertionError("unexpected")):
+            plugin._bind_route3_operators(receipt, library)
+        self.assertFalse(receipt["graph_fitting_schemas_defined"])
+        self.assertEqual(receipt["route3_ops"], ["graph_fitting"])
 
 
 class OldHostTests(unittest.TestCase):

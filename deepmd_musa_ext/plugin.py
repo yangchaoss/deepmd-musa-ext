@@ -30,6 +30,7 @@ import importlib.util
 import os
 import sys
 import threading
+import warnings
 from typing import Any
 
 PROVIDER_ENV = "DP_DEVICE_PROVIDER"
@@ -114,12 +115,38 @@ def _bind_route3_operators(receipt: dict[str, Any], library: Any) -> None:
             if callable(impl):
                 table.setdefault(op_name, impl)
     receipt["route3_modules"] = names
+    fitting = {"graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient"}
+    receipt["graph_fitting_schemas_defined"] = False
+    receipt["graph_fitting_registered"] = False
+    fitting_ready = fitting <= table.keys()
+    if fitting_ready:
+        try:
+            from deepmd.pt_expt.kernels import graph_fitting
+            missing = any(_schema_missing(name) for name in fitting)
+            receipt["graph_fitting_schemas_defined"] = not missing or bool(graph_fitting.ensure_schemas())
+        except (ImportError, AttributeError) as exc:
+            warnings.warn(f"graph fitting schema fallback unavailable; skipping registration: {exc}")
+            for name in fitting:
+                table.pop(name, None)
+    if fitting_ready and not receipt["graph_fitting_schemas_defined"]:
+        for name in fitting:
+            table.pop(name, None)
     for op_name, impl in table.items() if library is not None else ():
         try:
             library.impl(op_name, impl, "PrivateUse1")
         except Exception as exc:  # noqa: BLE001 - one bad op must not abort the bind
             receipt.setdefault("route3_errors", {})[op_name] = f"{type(exc).__name__}: {exc}"
     receipt["route3_ops"] = sorted(set(table) - set(receipt.get("route3_errors", {})))
+
+
+def _schema_missing(name: str) -> bool:
+    import torch
+
+    try:
+        torch._C._dispatch_find_schema_or_throw(f"deepmd::{name}", "")
+        return False
+    except RuntimeError:
+        return True
 
 
 def _bind_export_adapters(receipt: dict[str, Any]) -> None:
@@ -184,6 +211,10 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     _bind_route3_operators(receipt, library)
     _publish_host_device(torch, local_rank, receipt)
     _install_triton_runtime(receipt)
+    if {"graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient"} <= set(receipt.get("route3_ops", ())):
+        from deepmd.pt_expt.kernels import graph_fitting
+        graph_fitting.ensure_registered()
+        receipt["graph_fitting_registered"] = True
     _bind_export_adapters(receipt)
 
 
