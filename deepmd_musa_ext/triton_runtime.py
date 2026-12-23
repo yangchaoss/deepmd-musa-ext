@@ -19,12 +19,12 @@ _TRITON_DEVICE = "deepmd.pt_expt.kernels.triton.device"
 _HOST_CONTRACT = ("register_dispatch_key", "register_default_triton_levels")
 _DEVICE_CONTRACT = ("register_triton_order_cap",)
 MUSA_ORDER_CAPS = {
-    "sezm_triton::rotate_back": 0,
-    "sezm_triton::rotate_to_local_block": 1,
-    "sezm_triton::rotate_back_block": 1,
-    "sezm_triton::rotate_back_block_so2": 1,
-    "sezm_triton::flash_atten_aggregate": 1,
-    "sezm_triton::so2_rotate_mix": 1,
+    "sezm_triton::rotate_back": 2,
+    "sezm_triton::rotate_to_local_block": 2,
+    "sezm_triton::rotate_back_block": 2,
+    "sezm_triton::rotate_back_block_so2": 2,
+    "sezm_triton::flash_atten_aggregate": 2,
+    "sezm_triton::so2_rotate_mix": 2,
 }
 # Wave A keeps Triton levels at (0, 0) until Wave B closes fp64 where/validation/bwd2 gates.
 MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 0, 0
