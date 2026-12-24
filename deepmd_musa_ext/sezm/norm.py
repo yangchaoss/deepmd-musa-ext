@@ -138,9 +138,7 @@ def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight
         else:
             g_x = r * p_v - r3 * c_dot * w * xc
 
-    grad_scale = torch.zeros_like(adam_scale)
-    grad_scale.index_add_(0, expand_index, g_scale)
-    return g_dy, g_x, grad_scale
+    return g_dy, g_x, g_scale
 
 
 class _EquivRMSNormBwdFn(torch.autograd.Function):
