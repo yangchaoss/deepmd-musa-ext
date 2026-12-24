@@ -245,6 +245,7 @@ class Route3BindingTests(unittest.TestCase):
              patch.object(plugin, "_import_torch_musa", return_value=torch), \
              patch.object(plugin, "_publish_host_device", side_effect=lambda t, n, r: None), \
              patch.object(plugin, "_install_triton_runtime", side_effect=lambda r: None), \
+             patch.object(plugin, "_bind_sezm_operators", side_effect=lambda r, lib=None: None), \
              patch.object(plugin, "_bind_export_adapters", side_effect=lambda r: None):
             plugin._bind_musa(receipt)
         self.assertTrue(receipt["graph_fitting_schemas_defined"])

@@ -51,10 +51,13 @@ def receipt() -> dict[str, Any]:
 def reset_for_tests() -> None:
     """Forget the one-time bind; intended for isolated unit tests."""
     global _MOUNTED
+    from . import triton_runtime
+
     with _LOCK:
         _MOUNTED = False
         _LIBRARIES.clear()
         _receipt.clear()
+        triton_runtime._INSTALLED.clear()
 
 
 def requested_provider() -> str:
