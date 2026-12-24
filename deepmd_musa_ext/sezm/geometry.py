@@ -31,7 +31,7 @@ def dpa4_grid_pair(left, right, to_grid, from_grid):
     _, p, c = l_c.shape
     n = l_c.shape[0]
     g = t_c.shape[0]
-    out = torch.empty_like(l_c)
+    out = torch.empty(l_c.shape, device=l_c.device, dtype=l_c.dtype)
     rc = h["gp"].sezm_grid_pair_fwd(
         p, l_c.data_ptr(), r_c.data_ptr(), t_c.data_ptr(), f_c.data_ptr(), out.data_ptr(),
         n, c, g, _abi.stream(),
@@ -49,8 +49,8 @@ def dpa4_grid_pair_backward(grad_out, left, right, to_grid, from_grid):
     f_c = from_grid.contiguous()
     n, p, c = l_c.shape
     g = t_c.shape[0]
-    gl = torch.empty_like(l_c)
-    gr = torch.empty_like(r_c)
+    gl = torch.empty(l_c.shape, device=l_c.device, dtype=l_c.dtype)
+    gr = torch.empty(r_c.shape, device=r_c.device, dtype=r_c.dtype)
     rc = h["gp"].sezm_grid_pair_bwd(
         p, go_c.data_ptr(), l_c.data_ptr(), r_c.data_ptr(), t_c.data_ptr(), f_c.data_ptr(),
         gl.data_ptr(), gr.data_ptr(), n, c, g, _abi.stream(),
@@ -63,6 +63,7 @@ def dpa4_zonal_scatter(zonal, radial, dst, dst_order, dst_rowptr, node_scale, no
     h = _abi.libs()
     z_c = zonal.contiguous()
     r_c = radial.contiguous()
+    d_c = dst.contiguous()
     o_c = dst_order.contiguous()
     rp_c = dst_rowptr.contiguous()
     ns_c = node_scale.reshape(-1).contiguous()
@@ -91,8 +92,8 @@ def dpa4_zonal_scatter_backward(grad_out, zonal, radial, dst, node_scale):
     lmax = int(round((r_dim + 1) ** 0.5)) - 1
     n_slot = r_c.shape[1]
     c = r_c.shape[2]
-    gz = torch.empty_like(z_c)
-    gr = torch.zeros_like(r_c)
+    gz = torch.empty(z_c.shape, device=z_c.device, dtype=z_c.dtype)
+    gr = torch.zeros(r_c.shape, device=r_c.device, dtype=r_c.dtype)
     rc = h["zs"].sezm_zonal_scatter_bwd(
         lmax, go_c.data_ptr(), z_c.data_ptr(), r_c.data_ptr(), d_c.data_ptr(), ns_c.data_ptr(),
         gz.data_ptr(), gr.data_ptr(), e, c, n_slot, _abi.stream(),

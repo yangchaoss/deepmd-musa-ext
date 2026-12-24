@@ -59,13 +59,19 @@ def dpa4_flash_atten_fwd(x_local, runs, rescale, alpha, order, row_ptr, dst, lma
 def dpa4_flash_atten_bwd(gp, x_local, runs, rescale, alpha, order, row_ptr, dst, lmax, n_head):
     h = _abi.libs()
     gp_c = gp.contiguous()
+    runs_c = runs.contiguous()
+    rescale_c = rescale.contiguous()
+    alpha_c = alpha.contiguous()
+    dst_c = dst.contiguous()
+    order_c = order.contiguous()
+    row_ptr_c = row_ptr.contiguous()
     E, F, _, Cf = x_local.shape
-    gxl = torch.empty_like(x_local)
-    gruns = torch.empty_like(runs)
-    galpha = torch.empty_like(alpha)
+    gxl = torch.empty(x_local.shape, device=x_local.device, dtype=x_local.dtype)
+    gruns = torch.empty(runs.shape, device=runs.device, dtype=runs.dtype)
+    galpha = torch.empty(alpha.shape, device=alpha.device, dtype=alpha.dtype)
     rc = h["fa"].flash_bwd_f32_launch(
-        lmax, gp_c.data_ptr(), x_local.data_ptr(), runs.data_ptr(), rescale.data_ptr(), alpha.data_ptr(),
-        dst.data_ptr(), gxl.data_ptr(), gruns.data_ptr(), galpha.data_ptr(),
+        lmax, gp_c.data_ptr(), x_local.data_ptr(), runs_c.data_ptr(), rescale_c.data_ptr(), alpha_c.data_ptr(),
+        dst_c.data_ptr(), gxl.data_ptr(), gruns.data_ptr(), galpha.data_ptr(),
         E, F, Cf, n_head, x_local.stride(0), x_local.stride(1), x_local.stride(2), _abi.stream(),
     )
     assert rc == 0, f"flash_bwd rc={rc}"
@@ -75,26 +81,32 @@ def dpa4_flash_atten_bwd(gp, x_local, runs, rescale, alpha, order, row_ptr, dst,
 def dpa4_flash_atten_bwd2(gp, x_local, h_gxl, runs, h_gruns, rescale, alpha, h_galpha, order, row_ptr, dst, lmax, n_head):
     h = _abi.libs()
     gp_c = gp.contiguous()
+    runs_c = runs.contiguous()
+    rescale_c = rescale.contiguous()
+    alpha_c = alpha.contiguous()
+    order_c = order.contiguous()
+    row_ptr_c = row_ptr.contiguous()
+    dst_c = dst.contiguous()
     E, F, _, Cf = x_local.shape
-    N = row_ptr.numel() - 1
+    N = row_ptr_c.numel() - 1
     DIM = (lmax + 1) * (lmax + 1)
-    hx = h_gxl if h_gxl is not None else torch.zeros_like(x_local)
-    hr = h_gruns.contiguous() if h_gruns is not None else torch.zeros_like(runs)
-    ha = h_galpha.contiguous() if h_galpha is not None else torch.zeros_like(alpha)
+    hx = h_gxl.contiguous() if h_gxl is not None else torch.zeros_like(x_local)
+    hr = h_gruns.contiguous() if h_gruns is not None else torch.zeros_like(runs_c)
+    ha = h_galpha.contiguous() if h_galpha is not None else torch.zeros_like(alpha_c)
     d_gp = torch.empty((N, DIM, F * Cf), device=x_local.device, dtype=torch.float32)
     stream = _abi.stream()
     rc = h["fa"].flash_2nd_gather_f32_launch(
-        lmax, x_local.data_ptr(), hx.data_ptr(), runs.data_ptr(), hr.data_ptr(), rescale.data_ptr(),
-        alpha.data_ptr(), ha.data_ptr(), order.data_ptr(), row_ptr.data_ptr(), d_gp.data_ptr(),
+        lmax, x_local.data_ptr(), hx.data_ptr(), runs_c.data_ptr(), hr.data_ptr(), rescale_c.data_ptr(),
+        alpha_c.data_ptr(), ha.data_ptr(), order_c.data_ptr(), row_ptr_c.data_ptr(), d_gp.data_ptr(),
         N, F, Cf, n_head, x_local.stride(0), x_local.stride(1), x_local.stride(2), stream,
     )
     assert rc == 0, f"flash_2nd_gather rc={rc}"
-    dx = torch.empty_like(x_local)
-    dr = torch.empty_like(runs)
-    da = torch.empty_like(alpha)
+    dx = torch.empty(x_local.shape, device=x_local.device, dtype=x_local.dtype)
+    dr = torch.empty(runs.shape, device=runs.device, dtype=runs.dtype)
+    da = torch.empty(alpha.shape, device=alpha.device, dtype=alpha.dtype)
     rc = h["fa"].flash_2nd_edge_f32_launch(
-        lmax, gp_c.data_ptr(), x_local.data_ptr(), hx.data_ptr(), runs.data_ptr(), hr.data_ptr(), rescale.data_ptr(),
-        alpha.data_ptr(), ha.data_ptr(), dst.data_ptr(), dx.data_ptr(), dr.data_ptr(), da.data_ptr(),
+        lmax, gp_c.data_ptr(), x_local.data_ptr(), hx.data_ptr(), runs_c.data_ptr(), hr.data_ptr(), rescale_c.data_ptr(),
+        alpha_c.data_ptr(), ha.data_ptr(), dst_c.data_ptr(), dx.data_ptr(), dr.data_ptr(), da.data_ptr(),
         E, F, Cf, n_head, x_local.stride(0), x_local.stride(1), x_local.stride(2), stream,
     )
     assert rc == 0, f"flash_2nd_edge rc={rc}"
@@ -108,9 +120,10 @@ def dpa4_segment_softmax_fwd(logits, env, null_logit, order, row_ptr, dst):
     nl_c = null_logit.contiguous()
     o_c = order.contiguous()
     rp_c = row_ptr.contiguous()
+    dst.contiguous()
     N = rp_c.numel() - 1
     C = lg_c.size(1)
-    alpha = torch.empty_like(lg_c)
+    alpha = torch.empty(lg_c.shape, device=lg_c.device, dtype=lg_c.dtype)
     alpha_null = torch.empty((N, C), device=lg_c.device, dtype=torch.float32)
     rc = h["ss"].seg_softmax_fwd_f32_launch(
         lg_c.data_ptr(), ev_c.data_ptr(), nl_c.data_ptr(), o_c.data_ptr(), rp_c.data_ptr(),
@@ -123,14 +136,21 @@ def dpa4_segment_softmax_fwd(logits, env, null_logit, order, row_ptr, dst):
 def dpa4_segment_softmax_bwd(galpha, logits, env, null_logit, alpha, alpha_null, order, row_ptr):
     h = _abi.libs()
     ga_c = galpha.contiguous()
-    N = row_ptr.numel() - 1
+    logits.contiguous()
+    null_logit.contiguous()
+    alpha_c = alpha.contiguous()
+    alpha_null_c = alpha_null.contiguous()
+    env_c = env.contiguous()
+    order_c = order.contiguous()
+    row_ptr_c = row_ptr.contiguous()
+    N = row_ptr_c.numel() - 1
     C = ga_c.size(1)
-    glogit = torch.empty_like(ga_c)
-    genv = torch.empty_like(env)
+    glogit = torch.empty(ga_c.shape, device=ga_c.device, dtype=ga_c.dtype)
+    genv = torch.empty(env.shape, device=env.device, dtype=env.dtype)
     gnull = torch.empty((N, C), device=ga_c.device, dtype=torch.float32)
     rc = h["ss"].seg_softmax_bwd_f32_launch(
-        alpha.data_ptr(), alpha_null.data_ptr(), ga_c.data_ptr(), env.data_ptr(),
-        order.data_ptr(), row_ptr.data_ptr(),
+        alpha_c.data_ptr(), alpha_null_c.data_ptr(), ga_c.data_ptr(), env_c.data_ptr(),
+        order_c.data_ptr(), row_ptr_c.data_ptr(),
         glogit.data_ptr(), genv.data_ptr(), gnull.data_ptr(), N, C, _abi.stream(),
     )
     assert rc == 0, f"seg_softmax_bwd rc={rc}"
@@ -139,19 +159,25 @@ def dpa4_segment_softmax_bwd(galpha, logits, env, null_logit, alpha, alpha_null,
 
 def dpa4_segment_softmax_bwd2(h_glogit, h_genv, h_gnull, ga_c, alpha, alpha_null, env, order, row_ptr):
     h = _abi.libs()
-    N = row_ptr.numel() - 1
-    C = alpha.size(1)
-    hl = h_glogit.contiguous() if h_glogit is not None else torch.zeros_like(alpha)
-    he = h_genv.contiguous() if h_genv is not None else torch.zeros_like(env)
+    ga_c = ga_c.contiguous()
+    alpha_c = alpha.contiguous()
+    alpha_null_c = alpha_null.contiguous()
+    env_c = env.contiguous()
+    order_c = order.contiguous()
+    row_ptr_c = row_ptr.contiguous()
+    N = row_ptr_c.numel() - 1
+    C = alpha_c.size(1)
+    hl = h_glogit.contiguous() if h_glogit is not None else torch.zeros_like(alpha_c)
+    he = h_genv.contiguous() if h_genv is not None else torch.zeros_like(env_c)
     hn = h_gnull.contiguous() if h_gnull is not None else torch.zeros((C,), device=alpha.device, dtype=torch.float32)
-    dgalpha = torch.empty_like(alpha)
-    dlogit = torch.empty_like(alpha)
-    denv = torch.empty_like(env)
+    dgalpha = torch.empty(alpha.shape, device=alpha.device, dtype=alpha.dtype)
+    dlogit = torch.empty(alpha.shape, device=alpha.device, dtype=alpha.dtype)
+    denv = torch.empty(env.shape, device=env.device, dtype=env.dtype)
     dnull = torch.empty((N, C), device=alpha.device, dtype=torch.float32)
     rc = h["ss"].seg_softmax_2nd_f32_launch(
-        alpha.data_ptr(), alpha_null.data_ptr(), ga_c.data_ptr(),
-        hl.data_ptr(), he.data_ptr(), hn.data_ptr(), env.data_ptr(),
-        order.data_ptr(), row_ptr.data_ptr(),
+        alpha_c.data_ptr(), alpha_null_c.data_ptr(), ga_c.data_ptr(),
+        hl.data_ptr(), he.data_ptr(), hn.data_ptr(), env_c.data_ptr(),
+        order_c.data_ptr(), row_ptr_c.data_ptr(),
         dgalpha.data_ptr(), dlogit.data_ptr(), denv.data_ptr(), dnull.data_ptr(), N, C, _abi.stream(),
     )
     assert rc == 0, f"seg_softmax_2nd rc={rc}"
