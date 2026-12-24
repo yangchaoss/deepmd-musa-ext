@@ -1,0 +1,175 @@
+struct _musa_dim3 { int x, y, z; };
+#define threadIdx (_musa_dim3{TID_X, TID_Y, 0})
+#define blockIdx  (_musa_dim3{BID_X, BID_Y, 0})
+#define blockDim  (_musa_dim3{BDIM_X, BDIM_Y, 1})
+#define gridDim   (_musa_dim3{GDIM_X, 1, 1})
+static __device__ __forceinline__ float __expf(float x) { return expf(x); }
+static __device__ __forceinline__ float __shfl_down_sync(unsigned mask, float v, unsigned delta) {
+    (void)mask; union { float f; int i; } u, o; u.f = v; o.i = __musa_shfl_down_sync_i32(u.i, delta, 32); return o.f;
+}
+static __device__ __forceinline__ double __shfl_down_sync(unsigned mask, double v, unsigned delta) {
+    (void)mask; union { double d; int i[2]; } u, o; u.d = v;
+    o.i[0] = __musa_shfl_down_sync_i32(u.i[0], delta, 32);
+    o.i[1] = __musa_shfl_down_sync_i32(u.i[1], delta, 32);
+    return o.d;
+}
+static __device__ __forceinline__ float dpa_sqrt(float x) { return sqrtf(x); }
+static __device__ __forceinline__ float dpa_exp(float x) { return expf(x); }
+static __device__ __forceinline__ double dpa_rsqrt(double x) { return 1.0 / sqrtf((float)x); }
+static __device__ __forceinline__ double dpa_fmax(double a, double b) { return a > b ? a : b; }
+
+constexpr int kMaxFocus = 4;
+
+template <typename scalar_t>
+struct acc_type { using type = float; };
+
+extern "C" __global__ void competition_fwd_f32(
+    const float* __restrict__ u0,
+    const float* __restrict__ w_fc,
+    const float* __restrict__ bias,
+    const float* __restrict__ norm_scale,
+    float* __restrict__ alpha,
+    long n_edge,
+    int n_focus,
+    int cf,
+    int row_w,
+    float inv_tau,
+    float label_smoothing,
+    bool has_bias,
+    float norm_eps) {
+  const long edge = blockIdx.x;
+  if (edge >= n_edge) return;
+  const int focus = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  __shared__ float logits[kMaxFocus];
+  if (focus < n_focus) {
+    float logit = 0.0f;
+    float sq = 0.0f;
+    const float* gate = u0 + ((long)focus * n_edge + edge) * row_w;
+    if (norm_scale != nullptr) {
+      for (int channel = lane; channel < cf; channel += 32) {
+        const float v = gate[channel];
+        logit += v * norm_scale[(long)focus * cf + channel] * w_fc[channel * n_focus + focus];
+        sq += v * v;
+      }
+    } else {
+      for (int channel = lane; channel < cf; channel += 32) {
+        logit += gate[channel] * w_fc[channel * n_focus + focus];
+      }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      logit += __shfl_down_sync(0xffffffff, logit, offset);
+      sq += __shfl_down_sync(0xffffffff, sq, offset);
+    }
+    if (lane == 0) {
+      if (norm_scale != nullptr) {
+        logit /= dpa_sqrt(sq / (float)cf + norm_eps);
+      }
+      if (has_bias) {
+        logit += bias[focus];
+      }
+      logits[focus] = logit * inv_tau;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float maximum = logits[0];
+    for (int f = 1; f < n_focus; ++f) {
+      maximum = maximum > logits[f] ? maximum : logits[f];
+    }
+    float denominator = 0.0f;
+    float weights[kMaxFocus];
+    for (int f = 0; f < n_focus; ++f) {
+      weights[f] = dpa_exp(logits[f] - maximum);
+      denominator += weights[f];
+    }
+    const float smooth = label_smoothing / (float)n_focus;
+    const float scale = 1.0f - label_smoothing;
+    for (int f = 0; f < n_focus; ++f) {
+      alpha[edge * (long)n_focus + f] = weights[f] / denominator * scale + smooth;
+    }
+  }
+}
+
+extern "C" __global__ void competition_bwd_f32(
+    float* __restrict__ grad_u0,
+    const float* __restrict__ u0,
+    const float* __restrict__ w_fc,
+    const float* __restrict__ norm_scale,
+    const float* __restrict__ alpha,
+    const float* __restrict__ grad_alpha_mix,
+    const float* __restrict__ h_alpha,
+    double* __restrict__ grad_logit,
+    long n_edge,
+    int n_focus,
+    int cf,
+    int row_w,
+    double inv_tau,
+    double label_smoothing,
+    double norm_eps) {
+  const long edge = blockIdx.x;
+  if (edge >= n_edge) return;
+  __shared__ double gl_shared[kMaxFocus];
+  __shared__ double r_shared[kMaxFocus];
+  __shared__ double s_shared[kMaxFocus];
+  if (norm_scale != nullptr) {
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int n_warps = (int)(blockDim.x >> 5);
+    for (int focus = warp; focus < n_focus; focus += n_warps) {
+      const float* gate = u0 + ((long)focus * n_edge + edge) * row_w;
+      double dot = 0.0;
+      double sq = 0.0;
+      for (int channel = lane; channel < cf; channel += 32) {
+        const double v = (double)gate[channel];
+        dot += v * (double)norm_scale[(long)focus * cf + channel] * (double)w_fc[channel * n_focus + focus];
+        sq += v * v;
+      }
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_down_sync(0xffffffff, dot, offset);
+        sq += __shfl_down_sync(0xffffffff, sq, offset);
+      }
+      if (lane == 0) {
+        r_shared[focus] = dpa_rsqrt(sq / (double)cf + norm_eps);
+        s_shared[focus] = dot;
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    double p[kMaxFocus];
+    double ga[kMaxFocus];
+    double ga_mean = 0.0;
+    const double smooth_scale = 1.0 - label_smoothing;
+    for (int focus = 0; focus < n_focus; ++focus) {
+      const long row = edge * (long)n_focus + focus;
+      p[focus] = dpa_fmax(((double)alpha[row] - label_smoothing / (double)n_focus) / smooth_scale, 0.0);
+      ga[focus] = (double)grad_alpha_mix[row] * smooth_scale;
+      if (h_alpha != nullptr) {
+        ga[focus] += (double)h_alpha[row] * smooth_scale;
+      }
+      ga_mean += ga[focus] * p[focus];
+    }
+    for (int focus = 0; focus < n_focus; ++focus) {
+      const double gl = (ga[focus] - ga_mean) * p[focus] * inv_tau;
+      gl_shared[focus] = gl;
+      if (grad_logit != nullptr) {
+        grad_logit[edge * (long)n_focus + focus] = gl;
+      }
+    }
+  }
+  __syncthreads();
+  for (int index = threadIdx.x; index < n_focus * cf; index += blockDim.x) {
+    const int focus = index / cf;
+    const int channel = index - focus * cf;
+    const long u_index = ((long)focus * n_edge + edge) * row_w + channel;
+    double jac = (double)w_fc[channel * n_focus + focus];
+    if (norm_scale != nullptr) {
+      const double r = r_shared[focus];
+      jac = r * (double)norm_scale[(long)focus * cf + channel] * jac -
+            r * r * r * s_shared[focus] / (double)cf * (double)u0[u_index];
+    }
+    const float gate = (float)(gl_shared[focus] * jac);
+    grad_u0[u_index] = grad_u0[u_index] + gate;
+  }
+}
