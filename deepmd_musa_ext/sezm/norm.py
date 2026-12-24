@@ -8,23 +8,27 @@ from . import _abi
 
 SCHEMAS: dict[str, str] = {
     "dpa4_equiv_rmsnorm_fwd": (
-        "dpa4_equiv_rmsnorm_fwd(Tensor x, Tensor scale, Tensor bias, int lmax, float eps) "
+        "dpa4_equiv_rmsnorm_fwd(Tensor x, Tensor balance_weight, Tensor adam_scale, "
+        "Tensor expand_index, Tensor bias, float eps) "
         "-> (Tensor, Tensor, Tensor)"
     ),
     "dpa4_equiv_rmsnorm_bwd": (
-        "dpa4_equiv_rmsnorm_bwd(Tensor dy, Tensor x, Tensor scale, Tensor inv_rms, Tensor mean0, int lmax) "
+        "dpa4_equiv_rmsnorm_bwd(Tensor grad_out, Tensor x, Tensor balance_weight, "
+        "Tensor adam_scale, Tensor expand_index, Tensor inv_rms, Tensor x0_mean) "
         "-> (Tensor, Tensor, Tensor)"
     ),
     "dpa4_equiv_rmsnorm_bwd2": (
-        "dpa4_equiv_rmsnorm_bwd2(Tensor? h_dx, Tensor? h_dscale, Tensor? h_dbias, "
-        "Tensor dy, Tensor x, Tensor scale, Tensor inv_rms, Tensor mean0, "
-        "Tensor balance_weight, Tensor expand_index) -> (Tensor, Tensor, Tensor)"
+        "dpa4_equiv_rmsnorm_bwd2(Tensor? h_gx, Tensor? h_gscale, Tensor? h_gbias, "
+        "Tensor grad_out, Tensor x, Tensor balance_weight, Tensor adam_scale, "
+        "Tensor expand_index, Tensor inv_rms, Tensor x0_mean) -> (Tensor, Tensor, Tensor)"
     ),
 }
 
 
-def dpa4_equiv_rmsnorm_fwd(x, scale, bias, lmax, eps):
+def dpa4_equiv_rmsnorm_fwd(x, balance_weight, adam_scale, expand_index, bias, eps):
     h = _abi.libs()
+    lmax = adam_scale.shape[0] - 1
+    scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
     N, _, F, C = x.shape
     y = torch.empty_like(x)
     inv_rms = torch.empty((N, F), device=x.device, dtype=torch.float32)
@@ -39,26 +43,33 @@ def dpa4_equiv_rmsnorm_fwd(x, scale, bias, lmax, eps):
     return y, inv_rms, mean0
 
 
-def dpa4_equiv_rmsnorm_bwd(dy, x, scale, inv_rms, mean0, lmax):
+def dpa4_equiv_rmsnorm_bwd(grad_out, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean):
     h = _abi.libs()
+    lmax = adam_scale.shape[0] - 1
+    scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
     N, _, F, C = x.shape
     dx = torch.empty_like(x)
     dscale = torch.empty_like(scale)
     dbias = torch.empty((F, C), device=x.device, dtype=torch.float32)
     rc = h["norm"].equiv_rmsnorm_bwd_f32_launch(
-        dy.data_ptr(), x.data_ptr(), scale.data_ptr(),
-        inv_rms.data_ptr(), mean0.data_ptr(),
+        grad_out.data_ptr(), x.data_ptr(), scale.data_ptr(),
+        inv_rms.data_ptr(), x0_mean.data_ptr(),
         dx.data_ptr(), dscale.data_ptr(), dbias.data_ptr(),
         N, F, C, int(lmax), _abi.stream(),
     )
     if rc != 0:
         raise RuntimeError(f"equiv_rmsnorm_bwd_f32_launch failed: {rc}")
-    return dx, dscale, dbias
+    grad_scale = torch.zeros_like(adam_scale)
+    grad_scale.index_add_(0, expand_index, dscale)
+    return dx, grad_scale, dbias
 
 
-def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, dy, x, scale, inv_rms, mean0, balance_weight, expand_index):
+def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean):
+    scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
+    dy = grad_out
+    mean0 = x0_mean
     if h_dx is None and h_dscale is None and h_dbias is None:
-        return torch.zeros_like(dy), torch.zeros_like(x), torch.zeros_like(scale)
+        return torch.zeros_like(dy), torch.zeros_like(x), torch.zeros_like(adam_scale)
 
     xc = x.clone()
     xc[:, :1] -= mean0[:, None, :, None]
@@ -90,10 +101,10 @@ def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, dy, x, scale, inv_rms, mean
 
     if p_h is not None:
         g_s_exp = r * dy * (p_h - r2 * a * xc)
-        g_scale = torch.zeros_like(scale)
+        g_scale = torch.zeros_like(adam_scale)
         g_scale.index_add_(0, expand_index, g_s_exp.sum(dim=0))
     else:
-        g_scale = torch.zeros_like(scale)
+        g_scale = torch.zeros_like(adam_scale)
 
     if p_h is None and H_s is None:
         g_x = torch.zeros_like(x)
@@ -127,7 +138,9 @@ def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, dy, x, scale, inv_rms, mean
         else:
             g_x = r * p_v - r3 * c_dot * w * xc
 
-    return g_dy, g_x, g_scale
+    grad_scale = torch.zeros_like(adam_scale)
+    grad_scale.index_add_(0, expand_index, g_scale)
+    return g_dy, g_x, grad_scale
 
 
 class _EquivRMSNormBwdFn(torch.autograd.Function):

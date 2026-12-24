@@ -8,12 +8,12 @@ from . import _abi
 
 SCHEMAS: dict[str, str] = {
     "dpa4_flash_atten_fwd": (
-        "dpa4_flash_atten_fwd(Tensor x_local, Tensor runs, Tensor rescale, Tensor alpha, "
-        "Tensor order, Tensor row_ptr, int lmax, int n_head) -> Tensor"
+        "dpa4_flash_atten_fwd(Tensor x_local, Tensor wigner_dt, Tensor rescale, Tensor alpha, "
+        "Tensor order, Tensor row_ptr, Tensor dst, int lmax, int n_head) -> Tensor"
     ),
     "dpa4_flash_atten_bwd": (
-        "dpa4_flash_atten_bwd(Tensor gp, Tensor x_local, Tensor runs, Tensor rescale, Tensor alpha, "
-        "Tensor dst, int lmax, int n_head) -> (Tensor, Tensor, Tensor)"
+        "dpa4_flash_atten_bwd(Tensor grad_pre_gate, Tensor x_local, Tensor wigner_dt, Tensor rescale, Tensor alpha, "
+        "Tensor order, Tensor row_ptr, Tensor dst, int lmax, int n_head) -> (Tensor, Tensor, Tensor)"
     ),
     "dpa4_flash_atten_bwd2": (
         "dpa4_flash_atten_bwd2(Tensor gp, Tensor x_local, Tensor? h_gxl, Tensor runs, Tensor? h_gruns, "
@@ -21,22 +21,22 @@ SCHEMAS: dict[str, str] = {
         "int lmax, int n_head) -> (Tensor, Tensor, Tensor, Tensor)"
     ),
     "dpa4_segment_softmax_fwd": (
-        "dpa4_segment_softmax_fwd(Tensor logits, Tensor env, Tensor null_logit, "
-        "Tensor order, Tensor row_ptr) -> (Tensor, Tensor)"
+        "dpa4_segment_softmax_fwd(Tensor logits, Tensor edge_env, Tensor null_logit, "
+        "Tensor order, Tensor row_ptr, Tensor dst) -> (Tensor, Tensor)"
     ),
     "dpa4_segment_softmax_bwd": (
-        "dpa4_segment_softmax_bwd(Tensor galpha, Tensor alpha, Tensor alpha_null, "
-        "Tensor env, Tensor order, Tensor row_ptr) -> (Tensor, Tensor, Tensor)"
+        "dpa4_segment_softmax_bwd(Tensor galpha, Tensor logits, Tensor edge_env, Tensor null_logit, "
+        "Tensor alpha, Tensor alpha_null, Tensor order, Tensor row_ptr) -> (Tensor, Tensor, Tensor)"
     ),
     "dpa4_segment_softmax_bwd2": (
-        "dpa4_segment_softmax_bwd2(Tensor alpha, Tensor alpha_null, Tensor ga_c, "
-        "Tensor? h_glogit, Tensor? h_genv, Tensor? h_gnull, Tensor env, "
+        "dpa4_segment_softmax_bwd2(Tensor? h_logit, Tensor? h_env, Tensor? h_null, "
+        "Tensor galpha, Tensor alpha, Tensor alpha_null, Tensor edge_env, "
         "Tensor order, Tensor row_ptr) -> (Tensor, Tensor, Tensor, Tensor)"
     ),
 }
 
 
-def dpa4_flash_atten_fwd(x_local, runs, rescale, alpha, order, row_ptr, lmax, n_head):
+def dpa4_flash_atten_fwd(x_local, runs, rescale, alpha, order, row_ptr, dst, lmax, n_head):
     h = _abi.libs()
     runs_c = runs.contiguous()
     resc_c = rescale.to(torch.float32).contiguous()
@@ -56,7 +56,7 @@ def dpa4_flash_atten_fwd(x_local, runs, rescale, alpha, order, row_ptr, lmax, n_
     return out
 
 
-def dpa4_flash_atten_bwd(gp, x_local, runs, rescale, alpha, dst, lmax, n_head):
+def dpa4_flash_atten_bwd(gp, x_local, runs, rescale, alpha, order, row_ptr, dst, lmax, n_head):
     h = _abi.libs()
     gp_c = gp.contiguous()
     E, F, _, Cf = x_local.shape
@@ -101,7 +101,7 @@ def dpa4_flash_atten_bwd2(gp, x_local, h_gxl, runs, h_gruns, rescale, alpha, h_g
     return d_gp, dx, dr, da
 
 
-def dpa4_segment_softmax_fwd(logits, env, null_logit, order, row_ptr):
+def dpa4_segment_softmax_fwd(logits, env, null_logit, order, row_ptr, dst):
     h = _abi.libs()
     lg_c = logits.contiguous()
     ev_c = env.contiguous()
@@ -120,7 +120,7 @@ def dpa4_segment_softmax_fwd(logits, env, null_logit, order, row_ptr):
     return alpha, alpha_null
 
 
-def dpa4_segment_softmax_bwd(galpha, alpha, alpha_null, env, order, row_ptr):
+def dpa4_segment_softmax_bwd(galpha, logits, env, null_logit, alpha, alpha_null, order, row_ptr):
     h = _abi.libs()
     ga_c = galpha.contiguous()
     N = row_ptr.numel() - 1
@@ -137,7 +137,7 @@ def dpa4_segment_softmax_bwd(galpha, alpha, alpha_null, env, order, row_ptr):
     return glogit, genv, gnull.sum(dim=0)
 
 
-def dpa4_segment_softmax_bwd2(alpha, alpha_null, ga_c, h_glogit, h_genv, h_gnull, env, order, row_ptr):
+def dpa4_segment_softmax_bwd2(h_glogit, h_genv, h_gnull, ga_c, alpha, alpha_null, env, order, row_ptr):
     h = _abi.libs()
     N = row_ptr.numel() - 1
     C = alpha.size(1)
