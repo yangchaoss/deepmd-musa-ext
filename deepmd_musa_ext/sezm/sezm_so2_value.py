@@ -1163,15 +1163,20 @@ def musa_equiv_rmsnorm(x, scale, bias, balance_weight, expand_index, lmax, eps):
 
 
 def patch_dpa4_model(model):
-    """Bind MUSA native flash_atten + segment_softmax + grid_pair + zonal_scatter."""
-    import deepmd.pt.model.descriptor.sezm_nn.so2 as so2_mod
-    from deepmd.pt.model.descriptor.sezm_nn.embedding import GeometricInitialEmbedding
-    from deepmd.pt.model.descriptor.sezm_nn.grid_net import BaseGridNet
-    from deepmd.pt.model.descriptor.sezm_nn.norm import EquivariantRMSNorm
+    """Bind MUSA native flash_atten + segment_softmax + grid_pair + zonal_scatter + norm."""
     from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4
-    cached_edge_csr = so2_mod.cached_edge_csr
+    try:
+        from deepmd.pt.model.descriptor.sezm_nn.so2 import cached_edge_csr as _sezm_cached_edge_csr
+    except ImportError:
+        _sezm_cached_edge_csr = None
+    try:
+        from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import cached_edge_csr as _dpa4_cached_edge_csr
+    except ImportError:
+        _dpa4_cached_edge_csr = None
+    cached_edge_csr = _dpa4_cached_edge_csr or _sezm_cached_edge_csr
     # Bypass is_cuda & active_triton_level checks for MUSA segment_softmax via wrapper
     for m in model.modules():
+        cls_name = type(m).__name__
         if isinstance(m, DescrptDPA4):
             for blk in m.blocks:
                 sc = blk.so2_conv
@@ -1203,18 +1208,22 @@ def patch_dpa4_model(model):
                 and b.so2_conv._flash_atten_trains
                 for b in m.blocks
             )
-        elif isinstance(m, BaseGridNet):
-            slots = int(m.projector.to_grid_mat.shape[1])
+        elif cls_name in ("BaseGridNet", "S2GridNet") and hasattr(m, "projector") and hasattr(m.projector, "to_grid_mat"):
+            to_gm = m.projector.to_grid_mat
+            slots = int(to_gm.shape[1])
+            is_f32 = (getattr(to_gm, "dtype", None) is torch.float32) or (str(getattr(to_gm, "dtype", "")) == "float32")
             if (
-                m.projector.to_grid_mat.dtype is torch.float32
+                is_f32
+                and slots <= 27
                 and slots in _GRID_PAIR_SUPPORTED_SLOTS
                 and m.n_focus == 1
                 and m.channels % 32 == 0
             ):
                 m._grid_pair_fn = musa_grid_pair
                 m._grid_pair_train_fn = musa_grid_pair_train
-        elif isinstance(m, GeometricInitialEmbedding):
-            if 1 <= m.lmax <= 6 and m.dtype is torch.float32:
+        elif cls_name == "GeometricInitialEmbedding" and hasattr(m, "forward_fused_scatter"):
+            is_f32 = getattr(m, "dtype", None) in (None, torch.float32, "float32")
+            if 1 <= m.lmax <= 6 and is_f32:
                 m._cuda_scatter = True
                 m._can_fuse_scatter = lambda zc: (
                     zc.device.type == "musa" and zc.dtype is torch.float32
@@ -1233,22 +1242,29 @@ def patch_dpa4_model(model):
                         )
                     return _fs
                 m.forward_fused_scatter = _make_fs()
-        elif isinstance(m, EquivariantRMSNorm):
-            if m.dtype is torch.float32 and m.adam_scale.device.type == "musa":
-                def _make_norm_fwd(mod):
+        elif cls_name == "EquivariantRMSNorm" and hasattr(m, "adam_scale") and hasattr(m, "bias"):
+            if (
+                isinstance(m.adam_scale, torch.Tensor)
+                and m.adam_scale.dtype is torch.float32
+                and m.adam_scale.device.type == "musa"
+            ):
+                norm_cls = type(m)
+                def _make_norm_fwd(mod, cls):
+                    bw_t = torch.as_tensor(mod.balance_weight, device=mod.adam_scale.device, dtype=torch.float32)
+                    ei_t = torch.as_tensor(mod.expand_index, device=mod.adam_scale.device, dtype=torch.int64)
                     def _norm_fwd(x):
-                        if x.device.type != "musa" or mod.dtype is not torch.float32 or x.shape[0] == 0:
-                            return EquivariantRMSNorm.forward(mod, x)
+                        if x.device.type != "musa" or x.shape[0] == 0:
+                            return cls.forward(mod, x)
                         in_dtype = x.dtype
                         out = musa_equiv_rmsnorm(
                             x.to(dtype=torch.float32).contiguous(),
                             mod.adam_scale.contiguous(),
                             mod.bias.contiguous(),
-                            mod.balance_weight,
-                            mod.expand_index,
+                            bw_t,
+                            ei_t,
                             mod.lmax,
                             mod.eps,
                         )
                         return out.to(dtype=in_dtype)
                     return _norm_fwd
-                m.forward = _make_norm_fwd(m)
+                m.forward = _make_norm_fwd(m, norm_cls)
