@@ -128,6 +128,16 @@ _lib_comp.competition_bwd_f32_launch.argtypes = [
 ]
 _lib_comp.competition_bwd_f32_launch.restype = ctypes.c_int
 
+_lib_comp.competition_bwd2_f32_launch.argtypes = [
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint64,
+]
+_lib_comp.competition_bwd2_f32_launch.restype = ctypes.c_int
+
 _WS_CACHE = {}
 
 def _get_ws(device, bytes_needed=32 << 20):
@@ -397,54 +407,6 @@ def _sezm_so2_value_bwd2(
     )
     assert rc == 0, f"rm_fwd_pair_f32 rc={rc}"
 
-    gwfc2 = torch.empty((0,), device=dev, dtype=torch.float32)
-    gbias2 = torch.empty((0,), device=dev, dtype=torch.float32)
-    gscale2 = torch.empty((0,), device=dev, dtype=torch.float32)
-    ggxl_scale = None
-    galpha_head = None
-    gu0_head = None
-    jac_head = None
-    gl_first = None
-    ls = label_smoothing
-    inv_tau = 1.0 / softmax_tau
-    if apply_alpha:
-        alpha_acc = alpha_c.to(torch.float32)
-        ga_mix = kept_grad_alpha_mix.to(torch.float32) if kept_grad_alpha_mix is not None else (gxl_c * xl_c).sum(dim=-1, dtype=torch.float32) / alpha_acc
-        p = ((alpha_acc - ls / n_focus) / (1.0 - ls)).clamp_min(0.0)
-        ga = ga_mix * (1.0 - ls)
-        A = (ga * p).sum(dim=1, keepdim=True)
-        gl = p * (ga - A) * inv_tau
-        gl_first = gl
-        hgg = h_gu0[:, :, :cf].permute(1, 0, 2).to(torch.float32)
-        wfc_acc = w_fc.to(torch.float32)
-        if has_norm:
-            gate = u0[:, :, :cf].permute(1, 0, 2).to(torch.float32)
-            q = norm_scale.to(torch.float32) * wfc_acc.transpose(0, 1)
-            r = torch.rsqrt(gate.square().mean(dim=-1) + norm_eps)
-            S = torch.einsum("efi,fi->ef", gate, q)
-            A1 = torch.einsum("efi,fi->ef", hgg, q)
-            A2 = (hgg * gate).sum(dim=-1)
-            r3 = r * r * r
-            rS_cf = r3 * S / cf
-            s = r * A1 - rS_cf * A2
-            hh = (-r3 / cf).unsqueeze(-1) * (A1.unsqueeze(-1) * gate + A2.unsqueeze(-1) * q.unsqueeze(0) + S.unsqueeze(-1) * hgg) + (3.0 * r3 * r * r * S * A2 / (cf * cf)).unsqueeze(-1) * gate
-            gu0_head = (gl.unsqueeze(-1) * hh).to(torch.float32)
-            if not kept:
-                jac_head = r.unsqueeze(-1) * q.unsqueeze(0) - rS_cf.unsqueeze(-1) * gate
-            B = r.unsqueeze(-1) * hgg - (r3 * A2 / cf).unsqueeze(-1) * gate
-            glB = torch.einsum("ef,efi->fi", gl, B)
-            gwfc2 = (glB * norm_scale.to(torch.float32)).transpose(0, 1).to(w_fc.dtype).contiguous()
-            gscale2 = (glB * wfc_acc.transpose(0, 1)).to(norm_scale.dtype).contiguous()
-        else:
-            s = torch.einsum("efi,if->ef", hgg, wfc_acc)
-            gwfc2 = torch.einsum("ef,efi->if", gl, hgg).to(w_fc.dtype).contiguous()
-        if fc_bias is not None:
-            gbias2 = torch.zeros_like(fc_bias)
-        S2 = (s * p).sum(dim=1, keepdim=True)
-        h_ga = p * (s - S2) * (inv_tau * (1.0 - ls))
-        ggxl_scale = (h_ga / alpha_acc).to(torch.float32).contiguous()
-        galpha_head = ((s * (ga - A) - ga * S2) * (inv_tau / (1.0 - ls)) - h_ga * ga_mix / alpha_acc).to(torch.float32).contiguous()
-
     if not kept:
         # Fallback: replay bwd with keep_state=True, with_weights=False
         bwd_res = _sezm_so2_value_bwd(
@@ -457,10 +419,44 @@ def _sezm_so2_value_bwd2(
         kept_upstream = bwd_res[10]
         kept_grad_z = bwd_res[11]
         kept_gate_logit = bwd_res[12]
+        grad_u0_use = bwd_res[9]
+        if kept_grad_alpha_mix is None:
+            kept_grad_alpha_mix = bwd_res[13]
     else:
         kept_upstream = kept_upstream.contiguous()
         kept_grad_z = kept_grad_z.contiguous()
         kept_gate_logit = kept_gate_logit.contiguous()
+        grad_u0_use = kept_grad_u0.contiguous()
+
+    gwfc2 = torch.empty((0,), device=dev, dtype=torch.float32)
+    gbias2 = torch.empty((0,), device=dev, dtype=torch.float32)
+    gscale2 = torch.empty((0,), device=dev, dtype=torch.float32)
+    ggxl_scale = None
+    galpha_head = None
+    gu0_full = None
+    ls = label_smoothing
+    inv_tau = 1.0 / softmax_tau
+    if apply_alpha:
+        ga_mix_c = kept_grad_alpha_mix.contiguous() if kept_grad_alpha_mix is not None else ((gxl_c * xl_c).sum(dim=-1, dtype=torch.float32) / alpha_c).contiguous()
+        w_fc_c = w_fc.contiguous()
+        ns_c = norm_scale.contiguous() if has_norm else None
+        gwfc2 = torch.zeros_like(w_fc_c)
+        if has_norm:
+            gscale2 = torch.zeros_like(ns_c)
+            gu0_full = torch.zeros((n_focus, n_edge, row_w), device=dev, dtype=torch.float32)
+        if fc_bias is not None:
+            gbias2 = torch.zeros_like(fc_bias)
+        ggxl_scale = torch.empty((n_edge, n_focus), device=dev, dtype=torch.float32)
+        galpha_head = torch.empty((n_edge, n_focus), device=dev, dtype=torch.float32)
+        rc = _lib_comp.competition_bwd2_f32_launch(
+            u0.data_ptr(), h_gu0.data_ptr(), w_fc_c.data_ptr(), _ptr(ns_c),
+            alpha_c.data_ptr(), ga_mix_c.data_ptr(),
+            ggxl_scale.data_ptr(), galpha_head.data_ptr(),
+            gwfc2.data_ptr(), _ptr(gscale2) if has_norm else 0,
+            _ptr(gu0_full), grad_u0_use.data_ptr() if not kept else 0,
+            n_edge, n_focus, cf, row_w, inv_tau, ls, norm_eps, stream
+        )
+        assert rc == 0, f"competition_bwd2_f32_launch rc={rc}"
 
     ggo = torch.empty((n_edge, n_focus, row_w), device=dev, dtype=torch.float32)
     gz2 = torch.empty_like(z_c)
@@ -487,16 +483,8 @@ def _sezm_so2_value_bwd2(
     )
     assert rc == 0, f"mixing_bwd2_f32 rc={rc}"
 
-    grad_u0_use = kept_grad_u0.contiguous() if kept else bwd_res[9]
     if apply_alpha:
         galpha2.add_(galpha_head)
-        if not kept:
-            if has_norm:
-                g_gate = (gl_first.unsqueeze(-1) * jac_head).to(torch.float32)
-            else:
-                g_gate = torch.einsum("ef,if->efi", gl_first, w_fc.to(torch.float64)).to(torch.float32)
-            grad_u0_use = grad_u0_use.clone()
-            grad_u0_use[:, :, :cf].add_(g_gate.permute(1, 0, 2))
 
     gxe2 = torch.empty((n_edge, dim, c_wide), device=dev, dtype=torch.float32)
     gruns2 = torch.empty_like(runs_c)
@@ -518,9 +506,7 @@ def _sezm_so2_value_bwd2(
     assert rc == 0, f"bwd2 rm_segment_sum_f32 rc={rc}"
     gcb2 = pcb2.sum(dim=0) if rank > 0 else torch.empty((0,), device=dev, dtype=torch.float32)
 
-    if gu0_head is not None and gu0_head.numel() > 0:
-        gu0_full = torch.zeros((n_focus, n_edge, row_w), device=dev, dtype=torch.float32)
-        gu0_full[:, :, :cf].copy_(gu0_head.permute(1, 0, 2))
+    if gu0_full is not None and gu0_full.numel() > 0:
         gxe_h = torch.empty((n_edge, dim, c_wide), device=dev, dtype=torch.float32)
         gr_h = torch.empty_like(runs_c)
         gk_h = torch.empty_like(kc_c)
@@ -630,7 +616,7 @@ def _dpa4_zonal_scatter_bwd(grad_out, zonal, radial, dst, node_scale):
 def register_musa_sezm():
     ops = getattr(torch.ops, "deepmd", None)
     if ops is None or not hasattr(ops, "sezm_so2_value_fwd"):
-        lib_def = torch.library.Library("deepmd", "DEF")
+        lib_def = torch.library.Library("deepmd", "FRAGMENT" if ops is not None else "DEF")
         lib_def.define(
             "sezm_so2_value_fwd(Tensor x, Tensor src, Tensor runs, Tensor kc, "
             "Tensor cb, Tensor? w_fc, Tensor? fc_bias, Tensor? norm_scale, "
