@@ -51,7 +51,7 @@ def allow_op(op_name: str, **kwargs: Any) -> bool:
         if mode == "memory":
             return True
         lmax = kwargs.get("lmax", kwargs.get("L"))
-        channels = kwargs.get("C", kwargs.get("channels"))
+        channels = kwargs.get("C", kwargs.get("channels", kwargs.get("hidden_channels")))
         if lmax is None or channels is None:
             return False
         return int(lmax) <= 3 and int(lmax) * int(channels) <= 384
