@@ -1240,7 +1240,7 @@ def patch_dpa4_model(model):
             is_f32 = (getattr(to_gm, "dtype", None) is torch.float32) or (str(getattr(to_gm, "dtype", "")) == "float32")
             if (
                 is_f32
-                and slots <= 27
+                and slots <= 12
                 and slots in _GRID_PAIR_SUPPORTED_SLOTS
                 and m.n_focus == 1
                 and m.channels % 32 == 0
