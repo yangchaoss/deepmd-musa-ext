@@ -215,6 +215,27 @@ def _bind_sezm_operators(receipt: dict[str, Any], library: Any) -> None:
     receipt["sezm_ops"] = sorted(registered)
 
 
+def _install_musa_compat(receipt: dict[str, Any]) -> None:
+    """Install MUSA float64 geometry/where/argsort/sqrt compatibility patches if available."""
+    try:
+        import musa_compat
+    except ImportError:
+        return
+    installed = []
+    for name in (
+        "install_geometry_matmul",
+        "install_geometry_remainder",
+        "install_fp64_argsort",
+        "install_fp64_where",
+        "install_fp64_sqrt",
+    ):
+        fn = getattr(musa_compat, name, None)
+        if callable(fn):
+            fn()
+            installed.append(name)
+    receipt["musa_compat"] = installed
+
+
 def _bind_musa(receipt: dict[str, Any]) -> None:
     """Perform the one-time device/operator/export bind on a MUSA runtime."""
     local_rank = _local_rank()
@@ -222,6 +243,12 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     torch.musa.set_device(local_rank)
     if torch.musa.current_device() != local_rank:
         raise RuntimeError(f"MUSA rank binding failed for device {local_rank}")
+    try:
+        torch.set_float32_matmul_precision("high")
+        if hasattr(torch.backends, "musa") and hasattr(torch.backends.musa, "matmul"):
+            torch.backends.musa.matmul.allow_tf32 = True
+    except Exception:  # noqa: BLE001
+        pass
     receipt["dispatch_key"] = torch._C._dispatch_key_for_device("musa")
     receipt["privateuse1"] = torch._C._get_privateuse1_backend_name()
     receipt["device"] = f"musa:{local_rank}"
@@ -230,6 +257,7 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     _bind_route3_operators(receipt, library)
     _bind_sezm_operators(receipt, library)
     _publish_host_device(torch, local_rank, receipt)
+    _install_musa_compat(receipt)
     _install_triton_runtime(receipt)
     if {"graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient"} <= set(receipt.get("route3_ops", ())):
         from deepmd.pt_expt.kernels import graph_fitting

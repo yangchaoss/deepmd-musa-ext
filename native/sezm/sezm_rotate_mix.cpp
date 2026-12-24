@@ -32,6 +32,7 @@ MUfunction get_fn(const std::string& name) {
 }
 
 int pick_threads(int lmax, int c_wide) {
+    if (lmax <= 3 && c_wide <= 32) return 32;
     if (c_wide <= 64) return 64;
     if (lmax <= 3 && c_wide <= 128) return 128;
     return 256;

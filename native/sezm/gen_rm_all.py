@@ -439,7 +439,7 @@ for L in range(1, 7):
             'long ne,long sn,long sd,int cf,int cw){'
             f'dpa4_sezm_kernels::rotate_mix_fwd_kernel<float,{L},{R}>(x,src,wig,kc,cb,u,ne,sn,sd,cf,cw);}}'
         )
-        t_list = (64, 128, 256) if L <= 3 else (64, 256)
+        t_list = (32, 64, 128, 256) if L <= 3 else (64, 256)
         for T in t_list:
             mb = 1 if T == 256 else 2
             wrappers.append(
@@ -455,7 +455,7 @@ for L in range(1, 7):
                 'float*gxe,float*gw,float*gkc,float*pcb,long ne,long sn,long sd,int cf,int cw){'
                 f'dpa4_sezm_kernels::rotate_mix_bwd_kernel<float,{L},{R},{T},{mb}>(gu,x,src,wig,kc,cb,gxe,gw,gkc,pcb,ne,sn,sd,cf,cw);}}'
             )
-        for T in (64, 128, 256):
+        for T in ((32, 64, 128, 256) if L <= 3 else (64, 128, 256)):
             mb = 1 if T == 256 else 2
             wrappers.append(
                 f'extern "C" __global__ void rotate_mix_bwd2_mix_f32_l{L}_r{R}_t{T}('

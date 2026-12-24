@@ -39,7 +39,25 @@ void init_blas() {
     if (mublasCreate(&g_blas) != MUBLAS_STATUS_SUCCESS) g_blas = nullptr;
 }
 
+using bmm_cb_t = int (*)(
+    uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+    int, long, long, long,
+    long, long, long, long,
+    long, long, long, long,
+    int, int, uintptr_t, size_t, uintptr_t);
+using wgrad_cb_t = int (*)(
+    uintptr_t, uintptr_t, uintptr_t,
+    int, long, long, long,
+    long, long, long,
+    long, long, long,
+    int, uintptr_t, size_t, uintptr_t);
+bmm_cb_t g_bmm_cb = nullptr;
+wgrad_cb_t g_wgrad_cb = nullptr;
+
 }  // namespace
+
+extern "C" void sezm_mixing_set_bmm_cb(bmm_cb_t cb) { g_bmm_cb = cb; }
+extern "C" void sezm_mixing_set_wgrad_cb(wgrad_cb_t cb) { g_wgrad_cb = cb; }
 
 extern "C" int lt_block_bmm_f32(
     uintptr_t A, uintptr_t B, uintptr_t C, uintptr_t D,
@@ -48,23 +66,94 @@ extern "C" int lt_block_bmm_f32(
     long sa, long sb, long sc, long sd,
     int trans_b, int add, uintptr_t workspace, size_t ws_bytes, uintptr_t stream) {
     (void)workspace; (void)ws_bytes;
+    if (g_bmm_cb) {
+        int cb_rc = g_bmm_cb(A, B, C, D, batch, M, N, K, lda, ldb, ldc, ldd, sa, sb, sc, sd, trans_b, add, workspace, ws_bytes, stream);
+        if (cb_rc != -999) return cb_rc;
+    }
+    if (M >= 1024 && N <= 2048 && K <= 2048) {
+        if ((N & 31) == 0 && (K & 15) == 0 &&
+            (lda & 3) == 0 && (ldb & 3) == 0 && (sa & 3) == 0 && (sb & 3) == 0 &&
+            (((A | B) & 15) == 0)) {
+            const bool use64 = (N >= 128 && (N & 63) == 0);
+            const char* kname = use64
+                ? (trans_b ? (add ? "bmm_64x64_t1" : "bmm_64x64_t0") : (add ? "bmm_64x64_n1" : "bmm_64x64_n0"))
+                : (trans_b ? (add ? "bmm_64x32_t1" : "bmm_64x32_t0") : (add ? "bmm_64x32_n1" : "bmm_64x32_n0"));
+            MUfunction bmm_fn = get_fn(kname);
+            if (bmm_fn) {
+                unsigned tiles_m = (unsigned)((M + 63) / 64);
+                unsigned tiles_n = use64 ? (unsigned)(N >> 6) : (unsigned)(N >> 5);
+                void* args[] = {&A, &B, &C, &D, &batch, &M, &N, &K, &lda, &ldb, &ldc, &ldd, &sa, &sb, &sc, &sd};
+                return (int)muLaunchKernel(bmm_fn, tiles_m * tiles_n, (unsigned)batch, 1, 256, 1, 1, 0,
+                    reinterpret_cast<MUstream>(stream), args, nullptr);
+            }
+        }
+        MUfunction bmm_fn = get_fn("bmm_fused_add_f32");
+        if (bmm_fn) {
+            unsigned tiles_m = (unsigned)((M + 63) / 64);
+            unsigned tiles_n = (unsigned)((N + 31) / 32);
+            void* args[] = {&A, &B, &C, &D, &batch, &M, &N, &K, &lda, &ldb, &ldc, &ldd, &sa, &sb, &sc, &sd, &trans_b, &add};
+            return (int)muLaunchKernel(bmm_fn, tiles_m * tiles_n, (unsigned)batch, 1, 256, 1, 1, 0,
+                reinterpret_cast<MUstream>(stream), args, nullptr);
+        }
+    }
     std::call_once(g_blas_once, init_blas);
     if (!g_blas) return -10;
     mublasSetStream(g_blas, reinterpret_cast<musaStream_t>(stream));
-    if (add && C != D) {
-        const float* c_ptr = reinterpret_cast<const float*>(C);
-        float* d_ptr = reinterpret_cast<float*>(D);
-        for (int b = 0; b < batch; ++b) {
-            musaMemcpy2DAsync(
-                d_ptr + b * sd, (size_t)ldd * sizeof(float),
-                c_ptr + b * sc, (size_t)ldc * sizeof(float),
-                (size_t)N * sizeof(float), (size_t)M,
-                musaMemcpyDeviceToDevice, reinterpret_cast<musaStream_t>(stream));
-        }
-    }
     const float one = 1.0f;
-    const float beta = add ? 1.0f : 0.0f;
     mublasOperation_t tb_col = trans_b ? MUBLAS_OP_T : MUBLAS_OP_N;
+    const size_t tmp_bytes = (size_t)batch * (size_t)M * (size_t)N * sizeof(float);
+    if (add && workspace != 0 && ws_bytes >= tmp_bytes) {
+        const float zero = 0.0f;
+        mublasStatus_t st = mublasSgemmStridedBatched(
+            g_blas, tb_col, MUBLAS_OP_N,
+            (int)N, (int)M, (int)K,
+            &one,
+            reinterpret_cast<const float*>(B), (int)ldb, (long long)sb,
+            reinterpret_cast<const float*>(A), (int)lda, (long long)sa,
+            &zero,
+            reinterpret_cast<float*>(workspace), (int)N, (long long)(M * N),
+            batch);
+        if (st != MUBLAS_STATUS_SUCCESS) return -(100 + (int)st);
+        const bool vec4_ok = ((N & 3) == 0) && ((ldc & 3) == 0) && ((ldd & 3) == 0) &&
+                             ((sc & 3) == 0) && ((sd & 3) == 0) &&
+                             (((C | workspace | D) & 15) == 0);
+        if (vec4_ok) {
+            MUfunction add_fn = get_fn("mix_add_2d_vec4_f32");
+            if (!add_fn) return -1;
+            long N4 = N >> 2;
+            long ldc4 = ldc >> 2;
+            long ldw4 = N4;
+            long ldd4 = ldd >> 2;
+            long sc4 = sc >> 2;
+            long sw4 = (M * N) >> 2;
+            long sd4 = sd >> 2;
+            void* args[] = {&C, &workspace, &D, &batch, &M, &N4, &ldc4, &ldw4, &ldd4, &sc4, &sw4, &sd4};
+            unsigned gx = (unsigned)((M + 7) / 8);
+            unsigned gy = (unsigned)batch * (unsigned)((N4 + 31) / 32);
+            return (int)muLaunchKernel(add_fn, gx, gy, 1, 32, 8, 1, 0,
+                reinterpret_cast<MUstream>(stream), args, nullptr);
+        }
+        MUfunction add_fn = get_fn("mix_add_2d_f32");
+        if (!add_fn) return -1;
+        const long total = (long)batch * M * N;
+        long ldw = N;
+        long sw = M * N;
+        void* args[] = {&C, &workspace, &D, &batch, &M, &N, &ldc, &ldw, &ldd, &sc, &sw, &sd};
+        unsigned grid = (unsigned)((total + 255) / 256);
+        return (int)muLaunchKernel(add_fn, grid, 1, 1, 256, 1, 1, 0,
+            reinterpret_cast<MUstream>(stream), args, nullptr);
+    }
+    if (add && C != D) {
+        MUfunction copy = get_fn("mix_copy_2d_f32");
+        if (!copy) return -1;
+        const long total = (long)batch * M * N;
+        void* args[] = {&C, &D, &batch, &M, &N, &ldc, &ldd, &sc, &sd};
+        unsigned grid = (unsigned)((total + 255) / 256);
+        MUresult copy_rc = muLaunchKernel(copy, grid, 1, 1, 256, 1, 1, 0,
+            reinterpret_cast<MUstream>(stream), args, nullptr);
+        if (copy_rc != MUSA_SUCCESS) return (int)copy_rc;
+    }
+    const float beta = add ? 1.0f : 0.0f;
     mublasStatus_t st = mublasSgemmStridedBatched(
         g_blas, tb_col, MUBLAS_OP_N,
         (int)N, (int)M, (int)K,
@@ -83,7 +172,36 @@ extern "C" int lt_weight_grad_f32(
     long lda, long ldb, long ldc,
     long sa, long sb, long sc,
     int accumulate, uintptr_t workspace, size_t ws_bytes, uintptr_t stream) {
-    if (batch >= 2 && K >= 4096 && workspace != 0 && m <= 128 && n <= 128) {
+    if (g_wgrad_cb) {
+        int cb_rc = g_wgrad_cb(A, B, C, batch, m, n, K, lda, ldb, ldc, sa, sb, sc, accumulate, workspace, ws_bytes, stream);
+        if (cb_rc != -999) return cb_rc;
+    }
+    if (batch >= 1 && K >= 4096 && workspace != 0 && m <= 2048 && n <= 2048 &&
+        (m & 3) == 0 && (n & 3) == 0 && (lda & 3) == 0 && (ldb & 3) == 0 &&
+        (sa & 3) == 0 && (sb & 3) == 0 && (((A | B) & 15) == 0)) {
+        const bool use32 = (m <= 64 && n <= 64 && (m & 31) == 0 && (n & 31) == 0);
+        size_t slice_bytes = (size_t)batch * (size_t)m * (size_t)n * sizeof(float);
+        int sk = (int)(ws_bytes / slice_bytes);
+        if (sk > 56) sk = 56;
+        if (sk >= 1) {
+            MUfunction f1 = get_fn(use32 ? "gemm_tn_splitk_vec4_s1_f32" : "wgrad_64x64_reg_s1");
+            MUfunction f2 = get_fn("gemm_tn_splitk_s2_f32");
+            if (f1 && f2) {
+                unsigned tiles_m = use32 ? (unsigned)(m >> 5) : (unsigned)((m + 63) >> 6);
+                unsigned tiles_n = use32 ? (unsigned)(n >> 5) : (unsigned)((n + 63) >> 6);
+                unsigned grid1_x = tiles_m * tiles_n;
+                unsigned grid1_y = (unsigned)(batch * sk);
+                void* a1[] = {&A, &B, &workspace, &batch, &m, &n, &K, &lda, &ldb, &sa, &sb, &sk};
+                MUresult r1 = muLaunchKernel(f1, grid1_x, grid1_y, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), a1, nullptr);
+                if (r1 != MUSA_SUCCESS) return (int)r1;
+                long total = (long)batch * m * n;
+                unsigned grid2 = (unsigned)((total + 255) / 256);
+                void* a2[] = {&workspace, &C, &batch, &m, &n, &ldc, &sc, &sk, &accumulate};
+                return (int)muLaunchKernel(f2, grid2, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), a2, nullptr);
+            }
+        }
+    }
+    if (batch >= 1 && K >= 4096 && workspace != 0 && m <= 128 && n <= 128) {
         int sk = 64;
         while (sk > 1 && (size_t)batch * (size_t)sk * (size_t)m * (size_t)n * sizeof(float) > ws_bytes) {
             sk >>= 1;
@@ -104,6 +222,7 @@ extern "C" int lt_weight_grad_f32(
             return (int)muLaunchKernel(f2, grid2, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), a2, nullptr);
         }
     }
+    (void)workspace; (void)ws_bytes;
     std::call_once(g_blas_once, init_blas);
     if (!g_blas) return -10;
     mublasSetStream(g_blas, reinterpret_cast<musaStream_t>(stream));
@@ -127,7 +246,8 @@ extern "C" int mix_gate_fwd_f32(
     MUfunction f = get_fn("mixing_gate_fwd_f32");
     if (!f) return -1;
     void* args[] = {&u, &z, &gate_logit, &u_next, &total, &lmax, &cf};
-    unsigned grid = (unsigned)((total + 255) / 256);
+    long fe_total = total / ((long)(lmax + 1) * cf);
+    unsigned grid = (unsigned)((fe_total + 7) / 8);
     return (int)muLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
@@ -137,8 +257,9 @@ extern "C" int mix_final_f32(
     MUfunction f = get_fn("mixing_final_f32");
     if (!f) return -1;
     void* args[] = {&u, &z, &alpha, &out, &total, &n_edge, &n_focus, &row_w, &apply_alpha};
-    unsigned grid = (unsigned)((total + 255) / 256);
-    return (int)muLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
+    unsigned grid = (unsigned)(n_edge * n_focus);
+    unsigned bdim = ((row_w & 3) == 0 && (row_w >> 2) <= 64) ? 64u : 256u;
+    return (int)muLaunchKernel(f, grid, 1, 1, bdim, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
 extern "C" int mix_gate_bwd_f32(
@@ -149,7 +270,8 @@ extern "C" int mix_gate_bwd_f32(
     MUfunction f = get_fn(preserve_gate_logit ? "mixing_gate_bwd_f32_p1" : "mixing_gate_bwd_f32_p0");
     if (!f) return -1;
     void* args[] = {&g, &z, &gate_logit, &u_next, &grad_u_up, &grad_z_up, &gz, &glogit, &u_prev, &total, &lmax, &cf};
-    unsigned grid = (unsigned)((total + 255) / 256);
+    long fe_total = total / ((long)(lmax + 1) * cf);
+    unsigned grid = (unsigned)((fe_total + 7) / 8);
     return (int)muLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
@@ -160,7 +282,8 @@ extern "C" int mix_2nd_gate_f32(
     MUfunction f = get_fn("mixing_2nd_gate_f32");
     if (!f) return -1;
     void* args[] = {&hz, &hq_eff, &g, &z, &gate_logit, &grad_gz_up, &head, &dz, &dq, &total, &lmax, &cf};
-    unsigned grid = (unsigned)((total + 255) / 256);
+    long fe_total = total / ((long)(lmax + 1) * cf);
+    unsigned grid = (unsigned)((fe_total + 7) / 8);
     return (int)muLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
@@ -172,7 +295,8 @@ extern "C" int mix_2nd_final_f32(
     MUfunction f = get_fn("mixing_2nd_final_f32");
     if (!f) return -1;
     void* args[] = {&h, &final_buf, &grad_out, &x_local, &alpha, &gg_scale, &grad_grad_out, &grad_x_local_out, &grad_alpha_in, &n_edge, &n_focus, &row_w, &apply_alpha};
-    unsigned grid = (unsigned)(n_edge * n_focus);
+    const bool fast4 = ((row_w & 3) == 0 && (row_w >> 2) <= 64);
+    unsigned grid = fast4 ? (unsigned)((n_edge * n_focus + 3) / 4) : (unsigned)(n_edge * n_focus);
     return (int)muLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
@@ -184,7 +308,8 @@ extern "C" int mix_entry_bwd_f32(
     if (!f) return -1;
     void* args[] = {&grad_out, &x_local, &alpha, &g_focus, &grad_alpha, &n_edge, &n_focus, &row_w, &apply_alpha};
     unsigned grid = (unsigned)(n_edge * n_focus);
-    return (int)muLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
+    unsigned bdim = ((row_w & 3) == 0 && (row_w >> 2) <= 64) ? 64u : 256u;
+    return (int)muLaunchKernel(f, grid, 1, 1, bdim, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
 extern "C" int mixing_fwd_f32(

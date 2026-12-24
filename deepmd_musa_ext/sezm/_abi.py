@@ -209,6 +209,12 @@ def init_libs(lib_dir: str | None = None) -> bool:
 
     _SEZM_LIBS_AVAILABLE = True
     _configure_libs()
+    try:
+        from .triton_mixing import register_triton_mixing
+
+        register_triton_mixing(_lib_mix, mode=os.environ.get("DP_MIXING_MODE", "tf32"))
+    except Exception:  # noqa: BLE001
+        pass
     return True
 
 
