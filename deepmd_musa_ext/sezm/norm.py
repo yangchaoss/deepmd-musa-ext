@@ -26,11 +26,12 @@ SCHEMAS: dict[str, str] = {
 
 
 def dpa4_equiv_rmsnorm_fwd(x, balance_weight, adam_scale, expand_index, bias, eps):
+    x = x.contiguous()
     h = _abi.libs()
     lmax = adam_scale.shape[0] - 1
     scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
     N, _, F, C = x.shape
-    y = torch.empty_like(x)
+    y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     inv_rms = torch.empty((N, F), device=x.device, dtype=torch.float32)
     mean0 = torch.empty((N, F), device=x.device, dtype=torch.float32)
     rc = h["norm"].equiv_rmsnorm_fwd_f32_launch(
@@ -44,11 +45,13 @@ def dpa4_equiv_rmsnorm_fwd(x, balance_weight, adam_scale, expand_index, bias, ep
 
 
 def dpa4_equiv_rmsnorm_bwd(grad_out, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean):
+    grad_out = grad_out.contiguous()
+    x = x.contiguous()
     h = _abi.libs()
     lmax = adam_scale.shape[0] - 1
     scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
     N, _, F, C = x.shape
-    dx = torch.empty_like(x)
+    dx = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     dscale = torch.empty_like(scale)
     dbias = torch.empty((F, C), device=x.device, dtype=torch.float32)
     rc = h["norm"].equiv_rmsnorm_bwd_f32_launch(
@@ -65,8 +68,9 @@ def dpa4_equiv_rmsnorm_bwd(grad_out, x, balance_weight, adam_scale, expand_index
 
 
 def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean):
+    dy = grad_out.contiguous()
+    x = x.contiguous()
     scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
-    dy = grad_out
     mean0 = x0_mean
     if h_dx is None and h_dscale is None and h_dbias is None:
         return torch.zeros_like(dy), torch.zeros_like(x), torch.zeros_like(adam_scale)
@@ -86,7 +90,7 @@ def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight
         p_h[:, :1] -= p_h[:, :1].mean(dim=-1, keepdim=True)
         a = (p_h * xc * w).sum(dim=(1, 3), keepdim=True)
 
-    S = torch.index_select(scale, 0, expand_index).unsqueeze(0)
+    S = scale.unsqueeze(0)
     if p_h is not None:
         g_dy = r * S * (p_h - r2 * a * xc)
     else:
