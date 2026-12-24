@@ -3,154 +3,176 @@ import os
 import torch
 
 _LIB_DIR = os.environ.get("DP_SEZM_LIB_DIR", os.path.dirname(os.path.abspath(__file__)))
-_lib_rm = ctypes.CDLL(f"{_LIB_DIR}/libsezm_rotate_mix.so")
-_lib_mix = ctypes.CDLL(f"{_LIB_DIR}/libsezm_mixing.so")
-_lib_comp = ctypes.CDLL(f"{_LIB_DIR}/libsezm_competition.so")
-_lib_ss = ctypes.CDLL(f"{_LIB_DIR}/libsezm_segment_softmax.so")
-_lib_fa = ctypes.CDLL(f"{_LIB_DIR}/libsezm_flash_atten.so")
-_lib_gp = ctypes.CDLL(f"{_LIB_DIR}/libsezm_grid_pair.so")
-_lib_zs = ctypes.CDLL(f"{_LIB_DIR}/libsezm_zonal_scatter.so")
-_lib_norm = ctypes.CDLL(f"{_LIB_DIR}/libsezm_norm.so")
-_lib_norm.equiv_rmsnorm_fwd_f32_launch.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_uint64,
-]
-_lib_norm.equiv_rmsnorm_fwd_f32_launch.restype = ctypes.c_int
-_lib_norm.equiv_rmsnorm_bwd_f32_launch.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-]
-_lib_norm.equiv_rmsnorm_bwd_f32_launch.restype = ctypes.c_int
+_SEZM_LIBS_AVAILABLE = False
+_lib_rm = _lib_mix = _lib_comp = _lib_ss = _lib_fa = _lib_gp = _lib_zs = _lib_norm = None
 
-_lib_gp.sezm_grid_pair_fwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*5 + [ctypes.c_int]*3 + [ctypes.c_uint64]
-_lib_gp.sezm_grid_pair_fwd.restype = ctypes.c_int
-_lib_gp.sezm_grid_pair_bwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*7 + [ctypes.c_int]*3 + [ctypes.c_uint64]
-_lib_gp.sezm_grid_pair_bwd.restype = ctypes.c_int
 
-_lib_zs.sezm_zonal_scatter_fwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*6 + [ctypes.c_int]*3 + [ctypes.c_uint64]
-_lib_zs.sezm_zonal_scatter_fwd.restype = ctypes.c_int
-_lib_zs.sezm_zonal_scatter_bwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*7 + [ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_uint64]
-_lib_zs.sezm_zonal_scatter_bwd.restype = ctypes.c_int
+def sezm_available() -> bool:
+    return _SEZM_LIBS_AVAILABLE
 
-_lib_ss.seg_softmax_fwd_f32_launch.argtypes = [ctypes.c_uint64]*7 + [ctypes.c_long, ctypes.c_int, ctypes.c_uint64]
-_lib_ss.seg_softmax_fwd_f32_launch.restype = ctypes.c_int
-_lib_ss.seg_softmax_bwd_f32_launch.argtypes = [ctypes.c_uint64]*9 + [ctypes.c_long, ctypes.c_int, ctypes.c_uint64]
-_lib_ss.seg_softmax_bwd_f32_launch.restype = ctypes.c_int
-_lib_ss.seg_softmax_2nd_f32_launch.argtypes = [ctypes.c_uint64]*13 + [ctypes.c_long, ctypes.c_int, ctypes.c_uint64]
-_lib_ss.seg_softmax_2nd_f32_launch.restype = ctypes.c_int
 
-_lib_fa.flash_fwd_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*7 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
-_lib_fa.flash_fwd_f32_launch.restype = ctypes.c_int
-_lib_fa.flash_bwd_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*9 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
-_lib_fa.flash_bwd_f32_launch.restype = ctypes.c_int
-_lib_fa.flash_2nd_gather_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*10 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
-_lib_fa.flash_2nd_gather_f32_launch.restype = ctypes.c_int
-_lib_fa.flash_2nd_edge_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*12 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
-_lib_fa.flash_2nd_edge_f32_launch.restype = ctypes.c_int
+def _init_libs():
+    global _SEZM_LIBS_AVAILABLE, _lib_rm, _lib_mix, _lib_comp, _lib_ss, _lib_fa, _lib_gp, _lib_zs, _lib_norm
+    try:
+        _lib_rm = ctypes.CDLL(f"{_LIB_DIR}/libsezm_rotate_mix.so")
+        _lib_mix = ctypes.CDLL(f"{_LIB_DIR}/libsezm_mixing.so")
+        _lib_comp = ctypes.CDLL(f"{_LIB_DIR}/libsezm_competition.so")
+        _lib_ss = ctypes.CDLL(f"{_LIB_DIR}/libsezm_segment_softmax.so")
+        _lib_fa = ctypes.CDLL(f"{_LIB_DIR}/libsezm_flash_atten.so")
+        _lib_gp = ctypes.CDLL(f"{_LIB_DIR}/libsezm_grid_pair.so")
+        _lib_zs = ctypes.CDLL(f"{_LIB_DIR}/libsezm_zonal_scatter.so")
+        _lib_norm = ctypes.CDLL(f"{_LIB_DIR}/libsezm_norm.so")
+    except OSError:
+        _SEZM_LIBS_AVAILABLE = False
+        return
+    _SEZM_LIBS_AVAILABLE = True
+def _configure_libs():
+    if not _SEZM_LIBS_AVAILABLE:
+        return
+        _lib_norm.equiv_rmsnorm_fwd_f32_launch.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_uint64,
+    ]
+    _lib_norm.equiv_rmsnorm_fwd_f32_launch.restype = ctypes.c_int
+    _lib_norm.equiv_rmsnorm_bwd_f32_launch.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+    ]
+    _lib_norm.equiv_rmsnorm_bwd_f32_launch.restype = ctypes.c_int
 
-# Rotate-mix signatures (general lmax, rank)
-_lib_rm.rm_fwd_f32.argtypes = [
-    ctypes.c_int, ctypes.c_int,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-]
-_lib_rm.rm_fwd_f32.restype = ctypes.c_int
+    _lib_gp.sezm_grid_pair_fwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*5 + [ctypes.c_int]*3 + [ctypes.c_uint64]
+    _lib_gp.sezm_grid_pair_fwd.restype = ctypes.c_int
+    _lib_gp.sezm_grid_pair_bwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*7 + [ctypes.c_int]*3 + [ctypes.c_uint64]
+    _lib_gp.sezm_grid_pair_bwd.restype = ctypes.c_int
 
-_lib_rm.rm_fwd_pair_f32.argtypes = [
-    ctypes.c_int, ctypes.c_int,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
-    ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-]
-_lib_rm.rm_fwd_pair_f32.restype = ctypes.c_int
+    _lib_zs.sezm_zonal_scatter_fwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*6 + [ctypes.c_int]*3 + [ctypes.c_uint64]
+    _lib_zs.sezm_zonal_scatter_fwd.restype = ctypes.c_int
+    _lib_zs.sezm_zonal_scatter_bwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*7 + [ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_uint64]
+    _lib_zs.sezm_zonal_scatter_bwd.restype = ctypes.c_int
 
-_lib_rm.rm_bwd_f32.argtypes = [
-    ctypes.c_int, ctypes.c_int,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-]
-_lib_rm.rm_bwd_f32.restype = ctypes.c_int
+    _lib_ss.seg_softmax_fwd_f32_launch.argtypes = [ctypes.c_uint64]*7 + [ctypes.c_long, ctypes.c_int, ctypes.c_uint64]
+    _lib_ss.seg_softmax_fwd_f32_launch.restype = ctypes.c_int
+    _lib_ss.seg_softmax_bwd_f32_launch.argtypes = [ctypes.c_uint64]*9 + [ctypes.c_long, ctypes.c_int, ctypes.c_uint64]
+    _lib_ss.seg_softmax_bwd_f32_launch.restype = ctypes.c_int
+    _lib_ss.seg_softmax_2nd_f32_launch.argtypes = [ctypes.c_uint64]*13 + [ctypes.c_long, ctypes.c_int, ctypes.c_uint64]
+    _lib_ss.seg_softmax_2nd_f32_launch.restype = ctypes.c_int
 
-_lib_rm.rm_bwd2_f32.argtypes = [
-    ctypes.c_int, ctypes.c_int,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
-    ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-]
-_lib_rm.rm_bwd2_f32.restype = ctypes.c_int
+    _lib_fa.flash_fwd_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*7 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
+    _lib_fa.flash_fwd_f32_launch.restype = ctypes.c_int
+    _lib_fa.flash_bwd_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*9 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
+    _lib_fa.flash_bwd_f32_launch.restype = ctypes.c_int
+    _lib_fa.flash_2nd_gather_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*10 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
+    _lib_fa.flash_2nd_gather_f32_launch.restype = ctypes.c_int
+    _lib_fa.flash_2nd_edge_f32_launch.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*12 + [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int] + [ctypes.c_long]*3 + [ctypes.c_uint64]
+    _lib_fa.flash_2nd_edge_f32_launch.restype = ctypes.c_int
 
-_lib_rm.rm_segment_sum_f32.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_long, ctypes.c_uint64,
-]
-_lib_rm.rm_segment_sum_f32.restype = ctypes.c_int
+    # Rotate-mix signatures (general lmax, rank)
+    _lib_rm.rm_fwd_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+    ]
+    _lib_rm.rm_fwd_f32.restype = ctypes.c_int
 
-# Mixing full-loop signatures
-_lib_mix.mixing_fwd_f32.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_size_t,
-    ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.c_uint64,
-]
-_lib_mix.mixing_fwd_f32.restype = ctypes.c_int
+    _lib_rm.rm_fwd_pair_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+    ]
+    _lib_rm.rm_fwd_pair_f32.restype = ctypes.c_int
 
-_lib_mix.mixing_bwd_f32.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_size_t,
-    ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int,
-    ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint64,
-]
-_lib_mix.mixing_bwd_f32.restype = ctypes.c_int
-_lib_mix.mixing_bwd_h_f32.argtypes = _lib_mix.mixing_bwd_f32.argtypes + [ctypes.c_uint64, ctypes.c_uint64]
-_lib_mix.mixing_bwd_h_f32.restype = ctypes.c_int
+    _lib_rm.rm_bwd_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+    ]
+    _lib_rm.rm_bwd_f32.restype = ctypes.c_int
 
-_lib_mix.mixing_bwd2_f32.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_size_t,
-    ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.c_uint64,
-]
-_lib_mix.mixing_bwd2_f32.restype = ctypes.c_int
+    _lib_rm.rm_bwd2_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+    ]
+    _lib_rm.rm_bwd2_f32.restype = ctypes.c_int
 
-# Competition signatures
-_lib_comp.competition_fwd_f32_launch.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_float, ctypes.c_float, ctypes.c_uint8, ctypes.c_float, ctypes.c_uint64,
-]
-_lib_comp.competition_fwd_f32_launch.restype = ctypes.c_int
+    _lib_rm.rm_segment_sum_f32.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_long, ctypes.c_uint64,
+    ]
+    _lib_rm.rm_segment_sum_f32.restype = ctypes.c_int
 
-_lib_comp.competition_bwd_f32_launch.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint64,
-]
-_lib_comp.competition_bwd_f32_launch.restype = ctypes.c_int
+    # Mixing full-loop signatures
+    _lib_mix.mixing_fwd_f32.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_size_t,
+        ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.c_uint64,
+    ]
+    _lib_mix.mixing_fwd_f32.restype = ctypes.c_int
 
-_lib_comp.competition_bwd2_f32_launch.argtypes = [
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint64,
-]
-_lib_comp.competition_bwd2_f32_launch.restype = ctypes.c_int
+    _lib_mix.mixing_bwd_f32.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_size_t,
+        ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint64,
+    ]
+    _lib_mix.mixing_bwd_f32.restype = ctypes.c_int
+    _lib_mix.mixing_bwd_h_f32.argtypes = _lib_mix.mixing_bwd_f32.argtypes + [ctypes.c_uint64, ctypes.c_uint64]
+    _lib_mix.mixing_bwd_h_f32.restype = ctypes.c_int
+
+    _lib_mix.mixing_bwd2_f32.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_size_t,
+        ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.c_uint64,
+    ]
+    _lib_mix.mixing_bwd2_f32.restype = ctypes.c_int
+
+    # Competition signatures
+    _lib_comp.competition_fwd_f32_launch.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_uint8, ctypes.c_float, ctypes.c_uint64,
+    ]
+    _lib_comp.competition_fwd_f32_launch.restype = ctypes.c_int
+
+    _lib_comp.competition_bwd_f32_launch.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint64,
+    ]
+    _lib_comp.competition_bwd_f32_launch.restype = ctypes.c_int
+
+    _lib_comp.competition_bwd2_f32_launch.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint64,
+    ]
+    _lib_comp.competition_bwd2_f32_launch.restype = ctypes.c_int
+
+
+_init_libs()
+_configure_libs()
 
 _WS_CACHE = {}
 
@@ -628,6 +650,8 @@ def _dpa4_zonal_scatter_bwd(grad_out, zonal, radial, dst, node_scale):
 
 
 def register_musa_sezm():
+    if not _SEZM_LIBS_AVAILABLE:
+        return False
     ops = getattr(torch.ops, "deepmd", None)
     if ops is None or not hasattr(ops, "sezm_so2_value_fwd"):
         lib_def = torch.library.Library("deepmd", "FRAGMENT" if ops is not None else "DEF")
@@ -1164,6 +1188,8 @@ def musa_equiv_rmsnorm(x, scale, bias, balance_weight, expand_index, lmax, eps):
 
 def patch_dpa4_model(model):
     """Bind MUSA native flash_atten + segment_softmax + grid_pair + zonal_scatter + norm."""
+    if not _SEZM_LIBS_AVAILABLE:
+        return False
     from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4
     try:
         from deepmd.pt.model.descriptor.sezm_nn.so2 import cached_edge_csr as _sezm_cached_edge_csr
