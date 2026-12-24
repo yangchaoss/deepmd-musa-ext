@@ -98,6 +98,8 @@ _lib_mix.mixing_bwd_f32.argtypes = [
     ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint64,
 ]
 _lib_mix.mixing_bwd_f32.restype = ctypes.c_int
+_lib_mix.mixing_bwd_h_f32.argtypes = _lib_mix.mixing_bwd_f32.argtypes + [ctypes.c_uint64, ctypes.c_uint64]
+_lib_mix.mixing_bwd_h_f32.restype = ctypes.c_int
 
 _lib_mix.mixing_bwd2_f32.argtypes = [
     ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
@@ -270,7 +272,9 @@ def _sezm_so2_value_bwd(
     gl_scr = torch.empty((n_focus, n_edge, lg), device=dev, dtype=torch.float32) if (not keep_state and n_gated > 0) else g_focus
     glog_scr = torch.empty((n_focus, n_edge, lg), device=dev, dtype=torch.float32) if (keep_state and n_gated > 0) else g_focus
 
-    rc = _lib_mix.mixing_bwd_f32(
+    hz_c = h_z.contiguous() if h_z is not None else None
+    huf_c = h_uf.contiguous() if h_uf is not None else None
+    rc = _lib_mix.mixing_bwd_h_f32(
         gxl_c.data_ptr(), xl_c.data_ptr(), z_c.data_ptr(), uf_c.data_ptr(), alpha_c.data_ptr(),
         w0_c.data_ptr(), w1_c.data_ptr(), gw_c.data_ptr(), u0.data_ptr(),
         grad_u0.data_ptr(), grad_alpha.data_ptr(),
@@ -279,7 +283,8 @@ def _sezm_so2_value_bwd(
         g_focus.data_ptr(), u_pong.data_ptr(), gl_scr.data_ptr(), glog_scr.data_ptr(),
         ws_ptr, ws_bytes,
         n_gated, n_focus, n_edge, lmax, cf,
-        1 if apply_alpha else 0, 1 if with_weights else 0, 1 if keep_state else 0, stream
+        1 if apply_alpha else 0, 1 if with_weights else 0, 1 if keep_state else 0, stream,
+        _ptr(hz_c), _ptr(huf_c)
     )
     assert rc == 0, f"mixing_bwd_f32 rc={rc}"
 
@@ -850,6 +855,11 @@ class _FlashAttenFn(torch.autograd.Function):
 
 
 def musa_flash_atten_aggregate(x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, lmax, n_head):
+    if wigner_dt.dim() == 3:
+        m0 = torch.cat([wigner_dt[:, l * l:(l + 1) * (l + 1), l * l + l] for l in range(lmax + 1)], dim=1)
+        mm1 = torch.cat([wigner_dt[:, l * l:(l + 1) * (l + 1), l * l + l - 1] for l in range(1, lmax + 1)], dim=1)
+        mp1 = torch.cat([wigner_dt[:, l * l:(l + 1) * (l + 1), l * l + l + 1] for l in range(1, lmax + 1)], dim=1)
+        wigner_dt = torch.cat([m0, mm1, mp1], dim=1)
     return _FlashAttenFn.apply(x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, lmax, n_head)
 
 

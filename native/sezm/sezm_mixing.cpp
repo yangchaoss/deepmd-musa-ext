@@ -257,7 +257,7 @@ extern "C" int mixing_fwd_f32(
     return mix_final_f32(u_cur, act_scratch, alpha, x_local, (long)F * E * row_w, E, F, (int)row_w, apply_alpha, stream);
 }
 
-extern "C" int mixing_bwd_f32(
+extern "C" int mixing_bwd_h_f32(
     uintptr_t grad_out, uintptr_t x_local, uintptr_t z_all, uintptr_t u_final, uintptr_t alpha,
     uintptr_t w0_all, uintptr_t w1_all, uintptr_t gw_all, uintptr_t u0,
     uintptr_t g_cur_out, uintptr_t grad_alpha,
@@ -266,7 +266,7 @@ extern "C" int mixing_bwd_f32(
     uintptr_t g_focus, uintptr_t u_pong, uintptr_t gl_scratch, uintptr_t glogit_scratch,
     uintptr_t workspace, size_t ws_bytes,
     int G, int F, long E, int L, int cf, uint8_t apply_alpha, uint8_t with_weights, uint8_t keep_state,
-    uintptr_t stream) {
+    uintptr_t stream, uintptr_t h_z, uintptr_t h_uf) {
     const long m0 = (long)(L + 1) * cf;
     const long m1 = (long)(2 * L) * cf;
     const long row_w = m0 + m1;
@@ -326,9 +326,11 @@ extern "C" int mixing_bwd_f32(
         uintptr_t glogit = keep_state ? glogit_scratch : gl;
         const bool exact_bottom = (layer == 0 && u0 != 0);
         uintptr_t u_prev = exact_bottom ? 0 : (((G - 1 - layer) % 2 == 0) ? u_ping : u_pong);
+        uintptr_t gu_up = (h_uf != 0 && layer == G - 1) ? h_uf : 0;
+        uintptr_t gz_up = (h_z != 0) ? (h_z + (size_t)layer * act_bytes) : 0;
         rc = mix_gate_bwd_f32(
             keep_state ? 1 : 0, g_cur, z, gl, u_next,
-            0, 0, gz, keep_state ? glogit : 0, u_prev,
+            gu_up, gz_up, gz, keep_state ? glogit : 0, u_prev,
             total_gate, L, cf, stream);
         if (rc) return rc;
 
@@ -375,6 +377,23 @@ extern "C" int mixing_bwd_f32(
         u_next = u_in;
     }
     return 0;
+}
+
+extern "C" int mixing_bwd_f32(
+    uintptr_t grad_out, uintptr_t x_local, uintptr_t z_all, uintptr_t u_final, uintptr_t alpha,
+    uintptr_t w0_all, uintptr_t w1_all, uintptr_t gw_all, uintptr_t u0,
+    uintptr_t g_cur_out, uintptr_t grad_alpha,
+    uintptr_t grad_w0, uintptr_t grad_w1, uintptr_t grad_gw,
+    uintptr_t upstream_all, uintptr_t grad_z_all, uintptr_t kept_gl_all,
+    uintptr_t g_focus, uintptr_t u_pong, uintptr_t gl_scratch, uintptr_t glogit_scratch,
+    uintptr_t workspace, size_t ws_bytes,
+    int G, int F, long E, int L, int cf, uint8_t apply_alpha, uint8_t with_weights, uint8_t keep_state,
+    uintptr_t stream) {
+    return mixing_bwd_h_f32(
+        grad_out, x_local, z_all, u_final, alpha, w0_all, w1_all, gw_all, u0,
+        g_cur_out, grad_alpha, grad_w0, grad_w1, grad_gw,
+        upstream_all, grad_z_all, kept_gl_all, g_focus, u_pong, gl_scratch, glogit_scratch,
+        workspace, ws_bytes, G, F, E, L, cf, apply_alpha, with_weights, keep_state, stream, 0, 0);
 }
 
 extern "C" int mixing_bwd2_f32(
