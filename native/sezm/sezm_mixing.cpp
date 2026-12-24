@@ -83,7 +83,7 @@ extern "C" int lt_weight_grad_f32(
     long lda, long ldb, long ldc,
     long sa, long sb, long sc,
     int accumulate, uintptr_t workspace, size_t ws_bytes, uintptr_t stream) {
-    if (K >= 4096 && workspace != 0) {
+    if (K >= 4096 && workspace != 0 && m <= 128 && n <= 128) {
         int sk = 64;
         while (sk > 1 && (size_t)batch * (size_t)sk * (size_t)m * (size_t)n * sizeof(float) > ws_bytes) {
             sk >>= 1;
