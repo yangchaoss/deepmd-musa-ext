@@ -185,8 +185,8 @@ def sezm_so2_value_bwd(
     )
     assert rc == 0, f"mixing_bwd_f32 rc={rc}"
 
-    grad_w_fc = torch.empty((0,), device=dev, dtype=torch.float32)
-    grad_bias = torch.empty((0,), device=dev, dtype=torch.float32)
+    grad_w_fc = torch.zeros_like(w_fc) if (with_weights and w_fc is not None) else torch.empty((0,), device=dev, dtype=torch.float32)
+    grad_bias = torch.zeros_like(fc_bias) if (with_weights and fc_bias is not None) else torch.empty((0,), device=dev, dtype=torch.float32)
     grad_scale = torch.empty((0,), device=dev, dtype=torch.float32)
     if apply_alpha:
         w_fc_c = w_fc.contiguous()
@@ -230,10 +230,13 @@ def sezm_so2_value_bwd(
         n_node, dim * c_wide, stream,
     )
     assert rc == 0, f"rm_segment_sum_f32 rc={rc}"
-    grad_cb = pcb.sum(dim=0) if rank > 0 else torch.empty_like(cb_c)
+    grad_cb = pcb.sum(dim=0).reshape(cb_c.shape) if rank > 0 else torch.empty((0,), device=dev, dtype=torch.float32)
 
     kept_grad_u0 = grad_u0 if keep_state else torch.empty((0,), device=dev, dtype=torch.float32)
-    kept_grad_alpha_mix = grad_alpha if (keep_state and apply_alpha) else torch.empty((0, n_focus), device=dev, dtype=torch.float32)
+    kept_grad_alpha_mix = grad_alpha if (keep_state and apply_alpha) else torch.empty((0,), device=dev, dtype=torch.float32)
+    if not keep_state:
+        upstream_all = torch.empty((0,), device=dev, dtype=torch.float32)
+        kept_gl = torch.empty((0,), device=dev, dtype=torch.float32)
     return (
         grad_x, grad_runs, grad_kc, grad_cb,
         grad_w_fc, grad_bias,
@@ -318,8 +321,8 @@ def sezm_so2_value_bwd2(
         kept_gate_logit = kept_gate_logit.contiguous()
         grad_u0_use = kept_grad_u0.contiguous()
 
-    gwfc2 = torch.empty((0,), device=dev, dtype=torch.float32)
-    gbias2 = torch.empty((0,), device=dev, dtype=torch.float32)
+    gwfc2 = torch.zeros_like(w_fc) if w_fc is not None else torch.empty((0,), device=dev, dtype=torch.float32)
+    gbias2 = torch.zeros_like(fc_bias) if fc_bias is not None else torch.empty((0,), device=dev, dtype=torch.float32)
     gscale2 = torch.empty((0,), device=dev, dtype=torch.float32)
     ggxl_scale = None
     galpha_head = None
@@ -352,11 +355,15 @@ def sezm_so2_value_bwd2(
 
     ggo = torch.empty((n_edge, n_focus, row_w), device=dev, dtype=torch.float32)
     gz2 = torch.empty_like(z_c)
-    galpha2 = torch.empty((n_edge, n_focus), device=dev, dtype=torch.float32)
+    galpha2 = (
+        torch.empty((n_edge, n_focus), device=dev, dtype=torch.float32)
+        if apply_alpha
+        else torch.empty((0, alpha_c.shape[1]), device=dev, dtype=torch.float32)
+    )
     gw02 = torch.empty_like(w0_c)
     gw12 = torch.empty_like(w1_c)
     ggw2 = torch.empty_like(gw_c)
-    gxl2 = torch.empty_like(gxl_c) if apply_alpha else torch.empty((0,), device=dev, dtype=torch.float32)
+    gxl2 = torch.empty_like(xl_c) if apply_alpha else torch.empty((0,), device=dev, dtype=torch.float32)
 
     lg = lmax * cf
     hgz = torch.empty((n_focus, n_edge, row_w), device=dev, dtype=torch.float32)
@@ -397,7 +404,7 @@ def sezm_so2_value_bwd2(
         n_node, dim * c_wide, stream,
     )
     assert rc == 0, f"bwd2 rm_segment_sum_f32 rc={rc}"
-    gcb2 = pcb2.sum(dim=0) if rank > 0 else torch.empty((0,), device=dev, dtype=torch.float32)
+    gcb2 = pcb2.sum(dim=0).reshape(cb_c.shape) if rank > 0 else torch.empty((0,), device=dev, dtype=torch.float32)
 
     if gu0_full is not None and gu0_full.numel() > 0:
         gxe_h = torch.empty((n_edge, dim, c_wide), device=dev, dtype=torch.float32)
