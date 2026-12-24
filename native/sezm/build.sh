@@ -30,7 +30,7 @@ DP_KIT_DIR="$KIT_DIR" DP_SEZM_OUT_DIR="$OUT_DIR" python3 "$SCRIPT_DIR/gen_grid_p
 DP_KIT_DIR="$KIT_DIR" DP_SEZM_OUT_DIR="$OUT_DIR" python3 "$SCRIPT_DIR/gen_zonal_scatter.py"
 
 # Compile .mu -> .mubin
-for name in sezm_competition sezm_segment_softmax sezm_flash_atten sezm_mixing; do
+for name in sezm_competition sezm_segment_softmax sezm_flash_atten sezm_mixing sezm_norm; do
   "$COMPILE_MUBIN" "$SCRIPT_DIR/${name}.mu" "$OUT_DIR/${name}.mubin" --use_fast_math
 done
 for name in sezm_rotate_mix sezm_grid_pair sezm_zonal_scatter; do
@@ -39,7 +39,7 @@ done
 
 # Compile .cpp -> lib*.so
 COMMON_CXXFLAGS="-O3 -std=c++17 -fPIC -shared -I$SCRIPT_DIR -I/opt/dpa-fast/musa/include"
-for name in sezm_competition sezm_segment_softmax sezm_flash_atten sezm_rotate_mix sezm_grid_pair sezm_zonal_scatter; do
+for name in sezm_competition sezm_segment_softmax sezm_flash_atten sezm_rotate_mix sezm_grid_pair sezm_zonal_scatter sezm_norm; do
   /opt/ub/bin/g++ $COMMON_CXXFLAGS "$SCRIPT_DIR/${name}.cpp" \
     -L/usr/lib/x86_64-linux-gnu -lmusa -ldl \
     -o "$OUT_DIR/lib${name}.so"

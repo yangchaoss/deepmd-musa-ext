@@ -10,6 +10,20 @@ _lib_ss = ctypes.CDLL(f"{_LIB_DIR}/libsezm_segment_softmax.so")
 _lib_fa = ctypes.CDLL(f"{_LIB_DIR}/libsezm_flash_atten.so")
 _lib_gp = ctypes.CDLL(f"{_LIB_DIR}/libsezm_grid_pair.so")
 _lib_zs = ctypes.CDLL(f"{_LIB_DIR}/libsezm_zonal_scatter.so")
+_lib_norm = ctypes.CDLL(f"{_LIB_DIR}/libsezm_norm.so")
+_lib_norm.equiv_rmsnorm_fwd_f32_launch.argtypes = [
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_uint64,
+]
+_lib_norm.equiv_rmsnorm_fwd_f32_launch.restype = ctypes.c_int
+_lib_norm.equiv_rmsnorm_bwd_f32_launch.argtypes = [
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+]
+_lib_norm.equiv_rmsnorm_bwd_f32_launch.restype = ctypes.c_int
 
 _lib_gp.sezm_grid_pair_fwd.argtypes = [ctypes.c_int] + [ctypes.c_uint64]*5 + [ctypes.c_int]*3 + [ctypes.c_uint64]
 _lib_gp.sezm_grid_pair_fwd.restype = ctypes.c_int
@@ -1021,11 +1035,139 @@ def musa_zonal_scatter(zonal, radial, dst, dst_order, dst_rowptr, node_scale, no
     )
 
 
+class _EquivRMSNormBwdFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, dy, x, scale, inv_rms, mean0, balance_weight, expand_index, lmax):
+        N, _, F, C = x.shape
+        dx = torch.empty_like(x)
+        dscale = torch.empty_like(scale)
+        dbias = torch.empty((F, C), device=x.device, dtype=torch.float32)
+        stream = torch.musa.current_stream().musa_stream
+        rc = _lib_norm.equiv_rmsnorm_bwd_f32_launch(
+            dy.data_ptr(), x.data_ptr(), scale.data_ptr(),
+            inv_rms.data_ptr(), mean0.data_ptr(),
+            dx.data_ptr(), dscale.data_ptr(), dbias.data_ptr(),
+            N, F, C, int(lmax), stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"equiv_rmsnorm_bwd_f32_launch failed: {rc}")
+        ctx.save_for_backward(dy, x, scale, inv_rms, mean0, balance_weight, expand_index)
+        ctx.lmax = int(lmax)
+        return dx, dscale, dbias
+
+    @staticmethod
+    def backward(ctx, h_dx, h_dscale, h_dbias):
+        if h_dx is None and h_dscale is None and h_dbias is None:
+            return None, None, None, None, None, None, None, None
+        dy, x, scale, inv_rms, mean0, balance_weight, expand_index = ctx.saved_tensors
+        xc = x.clone()
+        xc[:, :1] -= mean0[:, None, :, None]
+        r = inv_rms[:, None, :, None]
+        r2 = r * r
+        r3 = r2 * r
+        r5 = r3 * r2
+        w = balance_weight[None, :, None, None]
+
+        p_h = None
+        a = None
+        if h_dx is not None:
+            p_h = h_dx.clone()
+            p_h[:, :1] -= p_h[:, :1].mean(dim=-1, keepdim=True)
+            a = (p_h * xc * w).sum(dim=(1, 3), keepdim=True)
+
+        S = torch.index_select(scale, 0, expand_index).unsqueeze(0)
+        if p_h is not None:
+            g_dy = r * S * (p_h - r2 * a * xc)
+        else:
+            g_dy = torch.zeros_like(dy)
+        if h_dscale is not None:
+            H_s = torch.index_select(h_dscale, 0, expand_index).unsqueeze(0)
+            g_dy = g_dy + r * H_s * xc
+        else:
+            H_s = None
+        if h_dbias is not None:
+            g_dy[:, 0] = g_dy[:, 0] + h_dbias.unsqueeze(0)
+
+        if p_h is not None:
+            g_s_exp = r * dy * (p_h - r2 * a * xc)
+            g_scale = torch.zeros_like(scale)
+            g_scale.index_add_(0, expand_index, g_s_exp.sum(dim=0))
+        else:
+            g_scale = None
+
+        if p_h is None and H_s is None:
+            g_x = None
+        else:
+            p_v = None
+            c_dot = None
+            if H_s is not None:
+                v = dy * H_s
+                p_v = v.clone()
+                p_v[:, :1] -= p_v[:, :1].mean(dim=-1, keepdim=True)
+                c_dot = (v * xc).sum(dim=(1, 3), keepdim=True)
+            if p_h is not None:
+                u = dy * S
+                p_u = u.clone()
+                p_u[:, :1] -= p_u[:, :1].mean(dim=-1, keepdim=True)
+                dot = (u * xc).sum(dim=(1, 3), keepdim=True)
+                b_dot = (u * p_h).sum(dim=(1, 3), keepdim=True)
+                if p_v is not None:
+                    g_x = (
+                        r * p_v
+                        - r3 * a * p_u
+                        - r3 * dot * w * p_h
+                        + (-r3 * (b_dot + c_dot) + 3.0 * r5 * dot * a) * w * xc
+                    )
+                else:
+                    g_x = (
+                        -r3 * a * p_u
+                        - r3 * dot * w * p_h
+                        + (-r3 * b_dot + 3.0 * r5 * dot * a) * w * xc
+                    )
+            else:
+                g_x = r * p_v - r3 * c_dot * w * xc
+
+        return g_dy, g_x, g_scale, None, None, None, None, None
+
+
+class _EquivRMSNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, scale, bias, balance_weight, expand_index, lmax, eps):
+        N, _, F, C = x.shape
+        y = torch.empty_like(x)
+        inv_rms = torch.empty((N, F), device=x.device, dtype=torch.float32)
+        mean0 = torch.empty((N, F), device=x.device, dtype=torch.float32)
+        stream = torch.musa.current_stream().musa_stream
+        rc = _lib_norm.equiv_rmsnorm_fwd_f32_launch(
+            x.data_ptr(), scale.data_ptr(), bias.data_ptr(),
+            y.data_ptr(), inv_rms.data_ptr(), mean0.data_ptr(),
+            N, F, C, int(lmax), float(eps), stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"equiv_rmsnorm_fwd_f32_launch failed: {rc}")
+        ctx.save_for_backward(x, scale, inv_rms, mean0, balance_weight, expand_index)
+        ctx.lmax = int(lmax)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, scale, inv_rms, mean0, balance_weight, expand_index = ctx.saved_tensors
+        dx, dscale, dbias = _EquivRMSNormBwdFn.apply(
+            dy.contiguous(), x, scale, inv_rms, mean0, balance_weight, expand_index, ctx.lmax
+        )
+        return dx, dscale, dbias, None, None, None, None
+
+
+def musa_equiv_rmsnorm(x, scale, bias, balance_weight, expand_index, lmax, eps):
+    return _EquivRMSNormFn.apply(x, scale, bias, balance_weight, expand_index, lmax, eps)
+
+
 def patch_dpa4_model(model):
     """Bind MUSA native flash_atten + segment_softmax + grid_pair + zonal_scatter."""
     import deepmd.pt.model.descriptor.sezm_nn.so2 as so2_mod
     from deepmd.pt.model.descriptor.sezm_nn.embedding import GeometricInitialEmbedding
     from deepmd.pt.model.descriptor.sezm_nn.grid_net import BaseGridNet
+    from deepmd.pt.model.descriptor.sezm_nn.norm import EquivariantRMSNorm
     from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4
     cached_edge_csr = so2_mod.cached_edge_csr
     # Bypass is_cuda & active_triton_level checks for MUSA segment_softmax via wrapper
@@ -1091,3 +1233,22 @@ def patch_dpa4_model(model):
                         )
                     return _fs
                 m.forward_fused_scatter = _make_fs()
+        elif isinstance(m, EquivariantRMSNorm):
+            if m.dtype is torch.float32 and m.adam_scale.device.type == "musa":
+                def _make_norm_fwd(mod):
+                    def _norm_fwd(x):
+                        if x.device.type != "musa" or mod.dtype is not torch.float32 or x.shape[0] == 0:
+                            return EquivariantRMSNorm.forward(mod, x)
+                        in_dtype = x.dtype
+                        out = musa_equiv_rmsnorm(
+                            x.to(dtype=torch.float32).contiguous(),
+                            mod.adam_scale.contiguous(),
+                            mod.bias.contiguous(),
+                            mod.balance_weight,
+                            mod.expand_index,
+                            mod.lmax,
+                            mod.eps,
+                        )
+                        return out.to(dtype=in_dtype)
+                    return _norm_fwd
+                m.forward = _make_norm_fwd(m)
