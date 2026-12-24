@@ -605,4 +605,3 @@ extern "C" __global__ void gemm_tn_splitk_s2_f32(
     float* c_ptr = C + (long)b * sc + row * ldc + col;
     *c_ptr = accumulate ? (*c_ptr + sum) : sum;
 }
-
