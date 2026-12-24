@@ -196,6 +196,22 @@ def _install_triton_runtime(receipt: dict[str, Any]) -> None:
     receipt["triton_runtime"] = triton_runtime.install("musa", receipt["dispatch_key"])
 
 
+def _bind_sezm_operators(receipt: dict[str, Any], library: Any) -> None:
+    """Bind Route-C native SEZM ops onto the single ``PrivateUse1`` library."""
+    from . import sezm
+
+    if not sezm.sezm_available():
+        receipt["sezm_ops"] = []
+        return
+    try:
+        registered = sezm.register_deepmd_ops(library)
+    except Exception as exc:  # noqa: BLE001 - never abort mount on optional SEZM bind
+        receipt["sezm_ops"] = []
+        receipt["sezm_error"] = f"{type(exc).__name__}: {exc}"
+        return
+    receipt["sezm_ops"] = sorted(registered)
+
+
 def _bind_musa(receipt: dict[str, Any]) -> None:
     """Perform the one-time device/operator/export bind on a MUSA runtime."""
     local_rank = _local_rank()
@@ -209,6 +225,7 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     receipt["hooks"].append("device_context")
     library = _bind_operator_namespace(torch, receipt)
     _bind_route3_operators(receipt, library)
+    _bind_sezm_operators(receipt, library)
     _publish_host_device(torch, local_rank, receipt)
     _install_triton_runtime(receipt)
     if {"graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient"} <= set(receipt.get("route3_ops", ())):
