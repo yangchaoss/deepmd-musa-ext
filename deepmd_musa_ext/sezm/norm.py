@@ -52,18 +52,16 @@ def dpa4_equiv_rmsnorm_bwd(grad_out, x, balance_weight, adam_scale, expand_index
     scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
     N, _, F, C = x.shape
     dx = torch.empty(x.shape, device=x.device, dtype=x.dtype)
-    dscale = torch.empty_like(scale)
+    grad_scale = torch.empty(adam_scale.shape, device=x.device, dtype=torch.float32)
     dbias = torch.empty((F, C), device=x.device, dtype=torch.float32)
     rc = h["norm"].equiv_rmsnorm_bwd_f32_launch(
         grad_out.data_ptr(), x.data_ptr(), scale.data_ptr(),
         inv_rms.data_ptr(), x0_mean.data_ptr(),
-        dx.data_ptr(), dscale.data_ptr(), dbias.data_ptr(),
+        dx.data_ptr(), grad_scale.data_ptr(), dbias.data_ptr(),
         N, F, C, int(lmax), _abi.stream(),
     )
     if rc != 0:
         raise RuntimeError(f"equiv_rmsnorm_bwd_f32_launch failed: {rc}")
-    grad_scale = torch.zeros_like(adam_scale)
-    grad_scale.index_add_(0, expand_index, dscale)
     return dx, grad_scale, dbias
 
 
