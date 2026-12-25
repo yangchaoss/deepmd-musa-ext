@@ -67,7 +67,7 @@ def _splitk_mm_s1_kernel(
         b_mask = (rk[:, None] < k_end) & (rn[None, :] < N)
         a = tl.load(a_ptr + rm[:, None] * sa_m + rk[None, :] * sa_k, mask=a_mask, other=0.0)
         b = tl.load(b_ptr + rk[:, None] * sb_k + rn[None, :] * sb_n, mask=b_mask, other=0.0)
-        acc += tl.dot(a, b, allow_tf32=False)
+        acc = tl.dot(a, b, acc, allow_tf32=True)
 
     out_mask = (rm[:, None] < M) & (rn[None, :] < N)
     tl.store(part_ptr + sk * sp_sk + rm[:, None] * sp_m + rn[None, :] * sp_n, acc, mask=out_mask)
@@ -85,7 +85,7 @@ def _splitk_mm_s2_kernel(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < MN
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for sk in range(SPLIT_K):
+    for sk in tl.static_range(SPLIT_K):
         acc += tl.load(part_ptr + sk * MN + offs, mask=mask, other=0.0)
     tl.store(out_ptr + offs, acc, mask=mask)
 
@@ -94,9 +94,9 @@ def triton_splitk_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Split-K Triton matmul for skinny-K (M <= 256, N <= 256, K >= 4096) on MUSA."""
     M, K = a.shape
     _, N = b.shape
-    SPLIT_K = 64
-    BM = 16 if M <= 16 else (32 if M <= 32 else 64)
-    BN = 16 if N <= 16 else (32 if N <= 32 else 64)
+    SPLIT_K = 84 if (M >= 32 and N >= 32) else 64
+    BM = 16 if M <= 16 else 32
+    BN = 16 if N <= 16 else 32
     BK = 32
     part = torch.empty((SPLIT_K, M, N), dtype=torch.float32, device=a.device)
     out = torch.empty((M, N), dtype=torch.float32, device=a.device)
@@ -108,6 +108,7 @@ def triton_splitk_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         b.stride(0), b.stride(1),
         M * N, N, 1,
         SPLIT_K=SPLIT_K, BM=BM, BN=BN, BK=BK,
+        num_warps=4, num_stages=3,
     )
     MN = M * N
     _splitk_mm_s2_kernel[(triton.cdiv(MN, 256),)](

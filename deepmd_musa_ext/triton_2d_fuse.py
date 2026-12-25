@@ -31,6 +31,8 @@ _BIN_OPS = {
 _UNARY_OPS = {
     "aten.neg.default": lambda x: f"(-{x})",
     "aten.sigmoid.default": lambda x: f"tl.sigmoid({x})",
+    "aten.sqrt.default": lambda x: f"tl.sqrt({x})",
+    "aten.rsqrt.default": lambda x: f"tl.rsqrt({x})",
 }
 _COMPUTE_OPS = set(_BIN_OPS) | set(_UNARY_OPS)
 _VIEW_OPS = {
@@ -417,6 +419,202 @@ def _fuse_3d_bcast_pass(
     return len(replacements), total_ops
 
 
+def _fuse_1d_elemwise_pass(
+    gm: torch.fx.GraphModule,
+    min_numel: int = 4096,
+    min_ops: int = 2,
+) -> tuple[int, int]:
+    """Fuse same-shape contiguous float32 elementwise DAGs (1D-4D) into 1D Triton kernels."""
+    nodes = list(gm.graph.nodes)
+    node_to_cluster: dict[torch.fx.Node, int] = {}
+    # Each cluster: [out_shp, numel, [nodes]]
+    clusters: list[tuple[tuple[int, ...], int, list[torch.fx.Node]]] = []
+
+    def _merge_clusters(cids: list[int]) -> int:
+        keep = min(cids)
+        for cid in sorted(cids):
+            if cid == keep:
+                continue
+            for mn in clusters[cid][2]:
+                node_to_cluster[mn] = keep
+            clusters[keep][2].extend(clusters[cid][2])
+            clusters[cid][2].clear()
+        return keep
+
+    for n in nodes:
+        t = _tname(n)
+        if t not in _COMPUTE_OPS:
+            continue
+        nv = n.meta.get("val")
+        shp = _shape(n)
+        dt = _dtype(n)
+        ne = _numel(shp)
+        if (
+            dt != torch.float32
+            or shp is None
+            or ne is None
+            or ne < min_numel
+            or n.kwargs
+            or not torch.is_tensor(nv)
+            or not nv.is_contiguous()
+        ):
+            continue
+
+        ok = True
+        parent_cids = []
+        for a in n.args:
+            if isinstance(a, torch.fx.Node):
+                av = a.meta.get("val")
+                ashp = _shape(a)
+                adt = _dtype(a)
+                if (
+                    adt != torch.float32
+                    or ashp != shp
+                    or not torch.is_tensor(av)
+                    or not av.is_contiguous()
+                ):
+                    ok = False
+                    break
+                if a in node_to_cluster:
+                    cid = node_to_cluster[a]
+                    if clusters[cid][1] == ne and cid not in parent_cids:
+                        parent_cids.append(cid)
+            elif not isinstance(a, (int, float)):
+                ok = False
+                break
+        if not ok:
+            continue
+
+        if parent_cids:
+            # Only merge if all nodes in parent_cids can be safely moved/kept in topo order
+            # (since we append in topo order, merging into `keep` preserves topo order as long as
+            # no external node depends on a node between them and feeds back into `keep`).
+            keep = _merge_clusters(parent_cids) if len(parent_cids) > 1 else parent_cids[0]
+            clusters[keep][2].append(n)
+            node_to_cluster[n] = keep
+        else:
+            cid = len(clusters)
+            clusters.append((shp, ne, [n]))
+            node_to_cluster[n] = cid
+
+    # Build topological order map to validate schedule safety
+    topo_pos = {n: i for i, n in enumerate(nodes)}
+    valid = []
+    for out_shp, ne, cl in clusters:
+        if len(cl) < min_ops:
+            continue
+        cl.sort(key=lambda x: topo_pos[x])
+        cl_set = set(cl)
+        ext_outs = [n for n in cl if any(u not in cl_set for u in n.users)]
+        if not ext_outs or len(ext_outs) > 4:
+            continue
+        last_node = cl[-1]
+        max_pos = topo_pos[last_node]
+        # Every external user of every ext_out must appear after last_node so placing new_node after last_node is valid.
+        if all(topo_pos[u] > max_pos for eo in ext_outs for u in eo.users if u not in cl_set):
+            valid.append((out_shp, ne, cl, ext_outs))
+
+    if not valid:
+        return 0, 0
+
+    import operator
+    lines = ["import torch, triton", "import triton.language as tl", ""]
+    replacements = []
+    total_ops = 0
+
+    for idx, (out_shp, ne, cl, ext_outs) in enumerate(valid):
+        cl_set = set(cl)
+        ext_inputs: list[torch.fx.Node] = []
+        ext_map: dict[torch.fx.Node, str] = {}
+        for n in cl:
+            for a in n.args:
+                if isinstance(a, torch.fx.Node) and a not in cl_set and a not in ext_map:
+                    ext_map[a] = f"in{len(ext_inputs)}"
+                    ext_inputs.append(a)
+        if not ext_inputs or len(ext_inputs) > 14:
+            continue
+
+        total_ops += len(cl)
+        in_params = ", ".join(f"{ext_map[x]}_ptr" for x in ext_inputs)
+        out_params = ", ".join(f"out{i}_ptr" for i in range(len(ext_outs)))
+        kname = f"_e1d_kernel_{idx}"
+        wname = f"e1d_run_{idx}"
+        lines.append("@triton.jit")
+        lines.append(f"def {kname}({in_params}, {out_params}, N_el, BLOCK: tl.constexpr):")
+        lines.append("    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)")
+        lines.append("    mask = offs < N_el")
+        for x in ext_inputs:
+            v = ext_map[x]
+            lines.append(f"    {v} = tl.load({v}_ptr + offs, mask=mask, other=0.0)")
+
+        val_map = dict(ext_map)
+        def _arg(a):
+            return val_map[a] if isinstance(a, torch.fx.Node) else repr(float(a))
+
+        for j, n in enumerate(cl):
+            t = _tname(n)
+            vname = f"v{j}"
+            if t in _UNARY_OPS:
+                lines.append(f"    {vname} = {_UNARY_OPS[t](_arg(n.args[0]))}")
+            else:
+                lines.append(f"    {vname} = {_arg(n.args[0])} {_BIN_OPS[t]} {_arg(n.args[1])}")
+            val_map[n] = vname
+
+        for oi, eo in enumerate(ext_outs):
+            lines.append(f"    tl.store(out{oi}_ptr + offs, {val_map[eo]}, mask=mask)")
+        lines.append("")
+
+        blk = 1024 if ne >= 65536 else 256
+        nwarps = 8 if ne >= 65536 else 4
+        in_args = ", ".join(f"x{i}" for i in range(len(ext_inputs)))
+        out_allocs = [f"    out{i} = torch.empty({out_shp}, device=x0.device, dtype=torch.float32)" for i in range(len(ext_outs))]
+        out_vars = ", ".join(f"out{i}" for i in range(len(ext_outs)))
+        lines.append(f"def {wname}({in_args}):")
+        lines.extend(out_allocs)
+        lines.append(f"    {kname}[(({ne} + {blk - 1}) // {blk},)]({in_args}, {out_vars}, {ne}, BLOCK={blk}, num_warps={nwarps})")
+        lines.append(f"    return {out_vars}" if len(ext_outs) == 1 else f"    return ({out_vars})")
+        lines.append("")
+        replacements.append((cl, ext_inputs, ext_outs, wname))
+
+    if not replacements:
+        return 0, 0
+
+    fd, mod_path = tempfile.mkstemp(prefix="triton_1d_fuse_", suffix=".py")
+    os.close(fd)
+    with open(mod_path, "w") as f:
+        f.write("\n".join(lines))
+    spec = importlib.util.spec_from_file_location("triton_1d_fuse_kernels", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    remap: dict[torch.fx.Node, torch.fx.Node] = {}
+    for cl, ext_inputs, ext_outs, wname in replacements:
+        fn = getattr(mod, wname)
+        mapped_inputs = tuple(remap.get(x, x) for x in ext_inputs)
+        anchor = cl[-1]
+        with gm.graph.inserting_after(anchor):
+            new_node = gm.graph.call_function(fn, args=mapped_inputs)
+            if len(ext_outs) == 1:
+                new_node.meta["val"] = ext_outs[0].meta.get("val")
+                ext_outs[0].replace_all_uses_with(new_node)
+                remap[ext_outs[0]] = new_node
+            else:
+                new_node.meta["val"] = tuple(eo.meta.get("val") for eo in ext_outs)
+                prev = new_node
+                for oi, eo in enumerate(ext_outs):
+                    with gm.graph.inserting_after(prev):
+                        gi = gm.graph.call_function(operator.getitem, args=(new_node, oi))
+                        gi.meta["val"] = eo.meta.get("val")
+                    eo.replace_all_uses_with(gi)
+                    remap[eo] = gi
+                    prev = gi
+        for n in reversed(cl):
+            if len(n.users) == 0:
+                gm.graph.erase_node(n)
+
+    return len(replacements), total_ops
+
+
 def apply_triton_2d_fusion(
     gm: torch.fx.GraphModule,
     min_d: int = 32,
@@ -424,14 +622,17 @@ def apply_triton_2d_fusion(
     min_numel: int = 65536,
     min_bcast_ops: int = 2,
 ) -> tuple[torch.fx.GraphModule, dict[str, int]]:
-    """Apply ``mul->sum(dim=-1)`` and cross-view ``(E, K, D>=32)`` broadcast fusion."""
+    """Apply ``mul->sum(dim=-1)``, cross-view ``(E, K, D>=32)`` broadcast, and 1D-4D elemwise fusion."""
     n_mul_sum = _fuse_mul_sum_pass(gm, min_d=min_d, max_d=max_sum_d, min_numel=min_numel)
     n_bcast_k, n_bcast_ops = _fuse_3d_bcast_pass(gm, min_d=min_d, min_numel=min_numel, min_ops=min_bcast_ops)
-    if n_mul_sum or n_bcast_k:
+    n_1d_k, n_1d_ops = _fuse_1d_elemwise_pass(gm, min_numel=4096, min_ops=2)
+    if n_mul_sum or n_bcast_k or n_1d_k:
         gm.graph.lint()
         gm.recompile()
     return gm, {
         "mul_sum": n_mul_sum,
         "bcast_2d_kernels": n_bcast_k,
         "bcast_2d_ops": n_bcast_ops,
+        "elem_1d_kernels": n_1d_k,
+        "elem_1d_ops": n_1d_ops,
     }

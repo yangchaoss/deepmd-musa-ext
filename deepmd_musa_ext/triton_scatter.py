@@ -168,13 +168,12 @@ def _csr_seg_sum_f32_kernel(
     tl.store(out_ptr + n * D + offs_d, acc, mask=m_d)
 
 
-def csr_segment_sum(
+def _csr_segment_sum_impl(
     x: torch.Tensor,
     order: torch.Tensor,
     row_ptr: torch.Tensor,
     n_nodes: int,
 ) -> torch.Tensor:
-    """CSR-segmented edge-to-node reduction without atomics (float32 / float64)."""
     out_shape = (n_nodes, *x.shape[1:])
     if n_nodes == 0 or x.shape[0] == 0:
         return torch.zeros(out_shape, dtype=x.dtype, device=x.device)
@@ -195,6 +194,76 @@ def csr_segment_sum(
     else:
         raise TypeError(f"csr_segment_sum supports float32/float64, got {x.dtype}")
     return out
+
+
+@torch.library.custom_op("deepmd_musa::csr_segment_sum", mutates_args=())
+def _csr_segment_sum_op(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    row_ptr: torch.Tensor,
+    n_nodes: int,
+) -> torch.Tensor:
+    return _csr_segment_sum_impl(x, order, row_ptr, n_nodes)
+
+
+@_csr_segment_sum_op.register_fake
+def _(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    row_ptr: torch.Tensor,
+    n_nodes: int,
+) -> torch.Tensor:
+    return torch.empty((n_nodes, *x.shape[1:]), dtype=x.dtype, device=x.device)
+
+
+@torch.library.custom_op("deepmd_musa::csr_segment_sum_dst", mutates_args=())
+def _csr_segment_sum_dst_op(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    row_ptr: torch.Tensor,
+    dst: torch.Tensor,
+    n_nodes: int,
+) -> torch.Tensor:
+    return _csr_segment_sum_impl(x, order, row_ptr, n_nodes)
+
+
+@_csr_segment_sum_dst_op.register_fake
+def _(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    row_ptr: torch.Tensor,
+    dst: torch.Tensor,
+    n_nodes: int,
+) -> torch.Tensor:
+    return torch.empty((n_nodes, *x.shape[1:]), dtype=x.dtype, device=x.device)
+
+
+def _csr_seg_sum_setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    _, _, _, dst, _ = inputs
+    ctx.save_for_backward(dst)
+
+
+def _csr_seg_sum_backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
+    (dst,) = ctx.saved_tensors
+    return grad_out.index_select(0, dst), None, None, None, None
+
+
+_csr_segment_sum_dst_op.register_autograd(
+    _csr_seg_sum_backward, setup_context=_csr_seg_sum_setup_context
+)
+
+
+def csr_segment_sum(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    row_ptr: torch.Tensor,
+    n_nodes: int,
+    dst: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CSR-segmented edge-to-node reduction without atomics (float32 / float64)."""
+    if dst is not None:
+        return _csr_segment_sum_dst_op(x, order, row_ptr, dst, int(n_nodes))
+    return _csr_segment_sum_op(x, order, row_ptr, int(n_nodes))
 
 
 @triton.jit

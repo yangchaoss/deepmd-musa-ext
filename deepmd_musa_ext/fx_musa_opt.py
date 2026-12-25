@@ -245,7 +245,28 @@ def rewrite_fx_for_musa(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
         torch.ops.aten.index_add.default: fast_index_add,
     }
     changed = False
+    _WEIGHT_GRAD_OUT_IDXS = {3, 4, 5, 6, 7, 8, 14}
     for node in gm.graph.nodes:
+        if (
+            node.op == "call_function"
+            and ("so2_value_train_bwd" in str(node.target) or "sezm_so2_value_bwd" in str(node.target))
+            and "bwd2" not in str(node.target)
+            and len(node.args) >= 2
+            and node.args[-1] is True
+        ):
+            live_w = any(
+                getattr(u.target, "__name__", None) == "getitem"
+                and len(u.args) >= 2
+                and u.args[1] in _WEIGHT_GRAD_OUT_IDXS
+                and len(u.users) > 0
+                for u in node.users
+            )
+            if not live_w:
+                new_args = list(node.args)
+                new_args[-1] = False
+                node.args = tuple(new_args)
+                changed = True
+                continue
         if node.op == "call_function" and node.target is torch.ops.aten.index_add.default:
             if _is_sh_deg_l3_index_add(gm, node):
                 node.target = _sh_deg_sum_l3_add
