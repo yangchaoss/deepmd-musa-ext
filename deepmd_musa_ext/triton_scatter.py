@@ -116,3 +116,117 @@ def triton_scatter_reduce_two(
         out = tensor.clone()
         return scatter_amax_dim0(src, index, tensor.shape[0], include_self=include_self, out=out)
     return torch.ops.aten.scatter_reduce.two(tensor, dim, index, src, reduce, include_self=include_self)
+
+
+@triton.jit
+def _csr_seg_sum_f64_kernel(
+    x_ptr,
+    order_ptr,
+    rp_ptr,
+    out_ptr,
+    N,
+    D,
+    BLOCK_D: tl.constexpr,
+):
+    n = tl.program_id(0)
+    if n >= N:
+        return
+    start = tl.load(rp_ptr + n)
+    end = tl.load(rp_ptr + n + 1)
+    offs_d = tl.arange(0, BLOCK_D)
+    m_d = offs_d < D
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float64)
+    for i in range(start, end):
+        e = tl.load(order_ptr + i)
+        val = tl.load(x_ptr + e * D + offs_d, mask=m_d, other=0.0)
+        acc += val
+    tl.store(out_ptr + n * D + offs_d, acc, mask=m_d)
+
+
+@triton.jit
+def _csr_seg_sum_f32_kernel(
+    x_ptr,
+    order_ptr,
+    rp_ptr,
+    out_ptr,
+    N,
+    D,
+    BLOCK_D: tl.constexpr,
+):
+    n = tl.program_id(0)
+    if n >= N:
+        return
+    start = tl.load(rp_ptr + n)
+    end = tl.load(rp_ptr + n + 1)
+    offs_d = tl.arange(0, BLOCK_D)
+    m_d = offs_d < D
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for i in range(start, end):
+        e = tl.load(order_ptr + i)
+        val = tl.load(x_ptr + e * D + offs_d, mask=m_d, other=0.0)
+        acc += val
+    tl.store(out_ptr + n * D + offs_d, acc, mask=m_d)
+
+
+def csr_segment_sum(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    row_ptr: torch.Tensor,
+    n_nodes: int,
+) -> torch.Tensor:
+    """CSR-segmented edge-to-node reduction without atomics (float32 / float64)."""
+    out_shape = (n_nodes, *x.shape[1:])
+    if n_nodes == 0 or x.shape[0] == 0:
+        return torch.zeros(out_shape, dtype=x.dtype, device=x.device)
+    x_c = x.contiguous()
+    order_c = order.contiguous()
+    rp_c = row_ptr.contiguous()
+    D = x_c.numel() // x_c.shape[0]
+    out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    BLOCK_D = max(16, triton.next_power_of_2(D))
+    if x.dtype == torch.float64:
+        _csr_seg_sum_f64_kernel[(n_nodes,)](
+            x_c, order_c, rp_c, out, n_nodes, D, BLOCK_D=BLOCK_D
+        )
+    elif x.dtype == torch.float32:
+        _csr_seg_sum_f32_kernel[(n_nodes,)](
+            x_c, order_c, rp_c, out, n_nodes, D, BLOCK_D=BLOCK_D
+        )
+    else:
+        raise TypeError(f"csr_segment_sum supports float32/float64, got {x.dtype}")
+    return out
+
+
+@triton.jit
+def _sh_deg_sum_l3_kernel(x_ptr, out_ptr, E, C: tl.constexpr, BLOCK_E: tl.constexpr):
+    pid = tl.program_id(0)
+    offs_e = pid * BLOCK_E + tl.arange(0, BLOCK_E)
+    m = offs_e < E
+    offs_c = tl.arange(0, C)
+    base_in = offs_e[:, None] * (15 * C) + offs_c[None, :]
+    base_out = offs_e[:, None] * (3 * C) + offs_c[None, :]
+    s0 = (
+        tl.load(x_ptr + base_in + 0 * C, mask=m[:, None], other=0.0)
+        + tl.load(x_ptr + base_in + 1 * C, mask=m[:, None], other=0.0)
+        + tl.load(x_ptr + base_in + 2 * C, mask=m[:, None], other=0.0)
+    )
+    tl.store(out_ptr + base_out + 0 * C, s0, mask=m[:, None])
+    s1 = tl.zeros((BLOCK_E, C), dtype=tl.float32)
+    for k in range(3, 8):
+        s1 += tl.load(x_ptr + base_in + k * C, mask=m[:, None], other=0.0)
+    tl.store(out_ptr + base_out + 1 * C, s1, mask=m[:, None])
+    s2 = tl.zeros((BLOCK_E, C), dtype=tl.float32)
+    for k in range(8, 15):
+        s2 += tl.load(x_ptr + base_in + k * C, mask=m[:, None], other=0.0)
+    tl.store(out_ptr + base_out + 2 * C, s2, mask=m[:, None])
+
+
+def sh_deg_sum_l3(x: torch.Tensor) -> torch.Tensor:
+    """Fused (E, 15, C) -> (E, 3, C) spherical-harmonic degree sum without atomics."""
+    E, M, C = x.shape
+    assert M == 15 and x.dtype == torch.float32
+    x_c = x.contiguous()
+    out = torch.empty((E, 3, C), dtype=torch.float32, device=x.device)
+    if E > 0:
+        _sh_deg_sum_l3_kernel[(triton.cdiv(E, 16),)](x_c, out, E, C=C, BLOCK_E=16)
+    return out

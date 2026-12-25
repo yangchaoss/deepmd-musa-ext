@@ -36,6 +36,16 @@ body = body.replace("__global__", "__device__ __forceinline__")
 body = re.sub(r"template\s*<[^>]*>\s*$", "", body.rstrip())
 
 bwd2_fast_kernels = r"""
+template <typename acc_t, typename scalar_t>
+__device__ __forceinline__ void warp_store_sum(acc_t v, scalar_t* dst, int lane) {
+  for (int off = 16; off > 0; off >>= 1) {
+    v += __shfl_down_sync(0xffffffff, v, off);
+  }
+  if (lane == 0) {
+    *dst = (scalar_t)v;
+  }
+}
+
 template <typename scalar_t, int L, int RANK, int MAX_THREADS, int MIN_BLOCKS>
 __device__ __forceinline__ void rotate_mix_bwd2_mix_kernel(
     const scalar_t* __restrict__ gu,
@@ -62,16 +72,17 @@ __device__ __forceinline__ void rotate_mix_bwd2_mix_kernel(
   constexpr int DIM = (L + 1) * (L + 1);
   constexpr int NW = 3 * DIM - 2;
   constexpr int KC_SLOTS = RANK > 0 ? (NS0 * NS0 + L * L) * RANK : 1;
+  constexpr bool W8 = (MAX_THREADS == 32);
   constexpr int MAX_WARPS = (MAX_THREADS + 31) / 32;
-  __shared__ acc_t part_kc[KC_SLOTS * MAX_WARPS];
+  __shared__ acc_t part_kc[W8 ? 1 : KC_SLOTS * MAX_WARPS];
 
-  const long edge = blockIdx.x;
+  const long edge = W8 ? ((long)blockIdx.x * 8 + (threadIdx.x >> 5)) : (long)blockIdx.x;
   if (edge >= n_edge) {
     return;
   }
-  const int c = threadIdx.x;
+  const int c = W8 ? (int)(threadIdx.x & 31) : (int)threadIdx.x;
   const bool active = c < c_wide;
-  const int n_warps = (int)((blockDim.x + 31) >> 5);
+  const int n_warps = W8 ? 1 : (int)((blockDim.x + 31) >> 5);
   const long row_w = (long)RED * cf;
   const long s = src[edge];
   const scalar_t* db = wig + edge * NW;
@@ -178,6 +189,7 @@ __device__ __forceinline__ void rotate_mix_bwd2_mix_kernel(
       }
     }
   } else {
+    scalar_t* gkb_w8 = gkc + edge * (long)(NS0 * NS0 + L * L) * RANK;
 #pragma unroll
     for (int i = 0; i < NS0; ++i) {
 #pragma unroll
@@ -185,8 +197,12 @@ __device__ __forceinline__ void rotate_mix_bwd2_mix_kernel(
         const acc_t prod = gy[o] * xl_s[i];
 #pragma unroll
         for (int t = 0; t < RANK; ++t) {
-          warp_partial_sum(prod * cbv[t], (i * NS0 + o) * RANK + t, n_warps,
-                           part_kc);
+          const int slot = (i * NS0 + o) * RANK + t;
+          if constexpr (W8) {
+            warp_store_sum(prod * cbv[t], gkb_w8 + slot, c);
+          } else {
+            warp_partial_sum(prod * cbv[t], slot, n_warps, part_kc);
+          }
         }
       }
     }
@@ -198,8 +214,12 @@ __device__ __forceinline__ void rotate_mix_bwd2_mix_kernel(
             gy[NS0 + o] * xl_s[NS0 + i] + gy[NS0 + L + o] * xl_s[NS0 + L + i];
 #pragma unroll
         for (int t = 0; t < RANK; ++t) {
-          warp_partial_sum(prod * cbv[t], (NS0 * NS0 + i * L + o) * RANK + t,
-                           n_warps, part_kc);
+          const int slot = (NS0 * NS0 + i * L + o) * RANK + t;
+          if constexpr (W8) {
+            warp_store_sum(prod * cbv[t], gkb_w8 + slot, c);
+          } else {
+            warp_partial_sum(prod * cbv[t], slot, n_warps, part_kc);
+          }
         }
       }
     }
@@ -255,10 +275,12 @@ __device__ __forceinline__ void rotate_mix_bwd2_mix_kernel(
         pcb_out[t * (long)c_wide] = (scalar_t)pcb_acc[t];
       }
     }
-    __syncthreads();
-    scalar_t* gkb = gkc + edge * (long)(NS0 * NS0 + L * L) * RANK;
-    for (int s2 = threadIdx.x; s2 < KC_SLOTS; s2 += blockDim.x) {
-      gkb[s2] = (scalar_t)finish_partial_sum(part_kc, s2, n_warps);
+    if constexpr (!W8) {
+      __syncthreads();
+      scalar_t* gkb = gkc + edge * (long)(NS0 * NS0 + L * L) * RANK;
+      for (int s2 = threadIdx.x; s2 < KC_SLOTS; s2 += blockDim.x) {
+        gkb[s2] = (scalar_t)finish_partial_sum(part_kc, s2, n_warps);
+      }
     }
   }
 }
@@ -289,16 +311,17 @@ __device__ __forceinline__ void rotate_mix_bwd2_rot_kernel(
   constexpr int DIM = (L + 1) * (L + 1);
   constexpr int NW = 3 * DIM - 2;
   constexpr int WIG_SLOTS = NW;
+  constexpr bool W8 = (MAX_THREADS == 32);
   constexpr int MAX_WARPS = (MAX_THREADS + 31) / 32;
-  __shared__ acc_t part_wig[WIG_SLOTS * MAX_WARPS];
+  __shared__ acc_t part_wig[W8 ? 1 : WIG_SLOTS * MAX_WARPS];
 
-  const long edge = blockIdx.x;
+  const long edge = W8 ? ((long)blockIdx.x * 8 + (threadIdx.x >> 5)) : (long)blockIdx.x;
   if (edge >= n_edge) {
     return;
   }
-  const int c = threadIdx.x;
+  const int c = W8 ? (int)(threadIdx.x & 31) : (int)threadIdx.x;
   const bool active = c < c_wide;
-  const int n_warps = (int)((blockDim.x + 31) >> 5);
+  const int n_warps = W8 ? 1 : (int)((blockDim.x + 31) >> 5);
   const long row_w = (long)RED * cf;
   const long s = src[edge];
   const scalar_t* db = wig + edge * NW;
@@ -395,7 +418,11 @@ __device__ __forceinline__ void rotate_mix_bwd2_rot_kernel(
       const int col = base + j;
       const acc_t xv = active ? (acc_t)xb[col * x_sd] : acc_t(0);
       const acc_t hv = active ? (acc_t)hxb[col * h_sd] : acc_t(0);
-      warp_partial_sum(g0k * hv + g0h * xv, base + j, n_warps, part_wig);
+      if constexpr (W8) {
+        warp_store_sum(g0k * hv + g0h * xv, gdb + base + j, c);
+      } else {
+        warp_partial_sum(g0k * hv + g0h * xv, base + j, n_warps, part_wig);
+      }
       acc_t gx_row = acc_t(0);
       if (dbh != nullptr) {
         gx_row += (acc_t)dbh[base + j] * g0k;
@@ -406,8 +433,13 @@ __device__ __forceinline__ void rotate_mix_bwd2_rot_kernel(
       if (l >= 1) {
         const int minus = DIM + base - 1 + j;
         const int plus = 2 * DIM + base - 2 + j;
-        warp_partial_sum(gmk * hv + gmh * xv, minus, n_warps, part_wig);
-        warp_partial_sum(gpk * hv + gph * xv, plus, n_warps, part_wig);
+        if constexpr (W8) {
+          warp_store_sum(gmk * hv + gmh * xv, gdb + minus, c);
+          warp_store_sum(gpk * hv + gph * xv, gdb + plus, c);
+        } else {
+          warp_partial_sum(gmk * hv + gmh * xv, minus, n_warps, part_wig);
+          warp_partial_sum(gpk * hv + gph * xv, plus, n_warps, part_wig);
+        }
         if (dbh != nullptr) {
           gx_row += (acc_t)dbh[minus] * gmk + (acc_t)dbh[plus] * gpk;
         }
@@ -421,10 +453,123 @@ __device__ __forceinline__ void rotate_mix_bwd2_rot_kernel(
     }
   }
 
-  __syncthreads();
-  for (int s2 = threadIdx.x; s2 < WIG_SLOTS; s2 += blockDim.x) {
-    gdb[s2] = (scalar_t)finish_partial_sum(part_wig, s2, n_warps);
+  if constexpr (!W8) {
+    __syncthreads();
+    for (int s2 = threadIdx.x; s2 < WIG_SLOTS; s2 += blockDim.x) {
+      gdb[s2] = (scalar_t)finish_partial_sum(part_wig, s2, n_warps);
+    }
   }
+}
+
+template <int L>
+__device__ __forceinline__ void rmbwd_w8_r1_kernel(
+    const float* __restrict__ gu, const float* __restrict__ x,
+    const long* __restrict__ src, const float* __restrict__ wig,
+    const float* __restrict__ kc, const float* __restrict__ cb,
+    float* __restrict__ gxe, float* __restrict__ gw,
+    float* __restrict__ gkc, float* __restrict__ pcb,
+    long n_edge, long x_sn, long x_sd, int cf, int c_wide) {
+  constexpr int NS0 = L + 1;
+  constexpr int RED = 3 * L + 1;
+  constexpr int DIM = (L + 1) * (L + 1);
+  constexpr int NW = 3 * DIM - 2;
+  constexpr int KC_SLOTS = NS0 * NS0 + L * L;
+  const long edge = (long)blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (edge >= n_edge) return;
+  const int c = threadIdx.x & 31;
+  const bool active = c < c_wide;
+  const long row_w = (long)RED * cf;
+  const long s = src[edge];
+  const float* xb = x + s * x_sn + (active ? c : 0);
+  const float* db = wig + edge * NW;
+  float xl[RED];
+  {
+    float xr[DIM];
+    #pragma unroll
+    for (int r = 0; r < DIM; ++r) xr[r] = active ? xb[r * x_sd] : 0.0f;
+    #pragma unroll
+    for (int l = 0; l <= L; ++l) {
+      const int base = l * l;
+      float a0 = 0.0f, am = 0.0f, ap = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < 2 * l + 1; ++j) {
+        const float xv = xr[base + j];
+        a0 += db[base + j] * xv;
+        if (l >= 1) {
+          am += db[DIM + base - 1 + j] * xv;
+          ap += db[2 * DIM + base - 2 + j] * xv;
+        }
+      }
+      xl[l] = a0;
+      if (l >= 1) { xl[NS0 + l - 1] = am; xl[NS0 + L + l - 1] = ap; }
+    }
+  }
+  const float cbv = active ? cb[c] : 0.0f;
+  const float* gub = gu + (long)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
+  float gy[RED];
+  #pragma unroll
+  for (int r = 0; r < RED; ++r) gy[r] = active ? gub[r * cf] : 0.0f;
+  float* gkb = gkc + edge * (long)KC_SLOTS;
+  #pragma unroll
+  for (int i = 0; i < NS0; ++i) {
+    #pragma unroll
+    for (int o = 0; o < NS0; ++o) {
+      warp_store_sum(gy[o] * xl[i] * cbv, gkb + i * NS0 + o, c);
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < L; ++i) {
+    #pragma unroll
+    for (int o = 0; o < L; ++o) {
+      warp_store_sum((gy[NS0 + o] * xl[NS0 + i] + gy[NS0 + L + o] * xl[NS0 + L + i]) * cbv,
+                     gkb + NS0 * NS0 + i * L + o, c);
+    }
+  }
+  float* gdb = gw + edge * NW;
+  float* gxb = gxe + edge * (long)DIM * c_wide + (active ? c : 0);
+  const float* kb = kc + edge * (long)KC_SLOTS;
+  float pcb_acc = 0.0f;
+  #pragma unroll
+  for (int l = 0; l <= L; ++l) {
+    const int base = l * l;
+    float g0 = 0.0f, gm = 0.0f, gp = 0.0f;
+    float raw0 = 0.0f;
+    #pragma unroll
+    for (int o = 0; o < NS0; ++o) {
+      const float k = kb[l * NS0 + o];
+      raw0 += k * gy[o];
+      g0 += k * cbv * gy[o];
+    }
+    pcb_acc += raw0 * xl[l];
+    if (l >= 1) {
+      float rawm = 0.0f, rawp = 0.0f;
+      #pragma unroll
+      for (int o = 0; o < L; ++o) {
+        const float k = kb[NS0 * NS0 + (l - 1) * L + o];
+        rawm += k * gy[NS0 + o];
+        rawp += k * gy[NS0 + L + o];
+        gm += k * cbv * gy[NS0 + o];
+        gp += k * cbv * gy[NS0 + L + o];
+      }
+      pcb_acc += rawm * xl[NS0 + l - 1] + rawp * xl[NS0 + L + l - 1];
+    }
+    #pragma unroll
+    for (int j = 0; j < 2 * l + 1; ++j) {
+      const int col = base + j;
+      const float xv = active ? xb[col * x_sd] : 0.0f;
+      float gx_row = db[base + j] * g0;
+      warp_store_sum(g0 * xv, gdb + base + j, c);
+      if (l >= 1) {
+        const int minus = DIM + base - 1 + j;
+        const int plus = 2 * DIM + base - 2 + j;
+        gx_row += db[minus] * gm + db[plus] * gp;
+        warp_store_sum(gm * xv, gdb + minus, c);
+        warp_store_sum(gp * xv, gdb + plus, c);
+      }
+      if (active) gxb[col * (long)c_wide] = gx_row;
+    }
+  }
+  if (active) pcb[edge * (long)c_wide + c] = pcb_acc;
 }
 """
 
@@ -477,6 +622,13 @@ wrappers.append(
     'const float*r,const long*o,const long*rp,float*out,long ns,long feat){'
     'dpa4_sezm_kernels::segment_sum_kernel<float>(r,o,rp,out,ns,feat);}'
 )
+for L in (1, 2, 3):
+    wrappers.append(
+        f'extern "C" __global__ void rotate_mix_bwd_w8_f32_l{L}_r1('
+        'const float*gu,const float*x,const long*src,const float*wig,const float*kc,const float*cb,'
+        'float*gxe,float*gw,float*gkc,float*pcb,long ne,long sn,long sd,int cf,int cw){'
+        f'dpa4_sezm_kernels::rmbwd_w8_r1_kernel<{L}>(gu,x,src,wig,kc,cb,gxe,gw,gkc,pcb,ne,sn,sd,cf,cw);}}'
+    )
 
 (p / "sezm_rotate_mix.mu").write_text(shim + "\n" + body + "\n" + "\n".join(wrappers) + "\n")
 print("Wrote sezm_rotate_mix.mu with", len(wrappers), "wrappers")

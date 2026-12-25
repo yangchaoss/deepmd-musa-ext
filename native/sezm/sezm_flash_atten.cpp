@@ -54,7 +54,9 @@ extern "C" int flash_bwd_f32_launch(
     char name[64]; std::snprintf(name, sizeof(name), "flash_bwd_f32_l%d", lmax);
     MUfunction fn = get_fn(name); if (!fn) return -1;
     void* args[] = {&gp, &xl, &runs, &resc, &alpha, &dst, &gxl, &gruns, &galpha, &E, &F, &Cf, &H, &xs0, &xs1, &xs2};
-    return (int)muLaunchKernel(fn, (unsigned)E, 1, 1, pick_block(F * Cf), 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
+    unsigned gx = (F * Cf <= 32) ? (unsigned)((E + 7) / 8) : (unsigned)E;
+    unsigned bx = (F * Cf <= 32) ? 256u : pick_block(F * Cf);
+    return (int)muLaunchKernel(fn, gx, 1, 1, bx, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
 extern "C" int flash_2nd_gather_f32_launch(
@@ -64,7 +66,9 @@ extern "C" int flash_2nd_gather_f32_launch(
     char name[64]; std::snprintf(name, sizeof(name), "flash_2nd_gather_f32_l%d", lmax);
     MUfunction fn = get_fn(name); if (!fn) return -1;
     void* args[] = {&xl, &hx, &runs, &hruns, &resc, &alpha, &halpha, &order, &row_ptr, &out, &N, &F, &Cf, &H, &xs0, &xs1, &xs2};
-    return (int)muLaunchKernel(fn, (unsigned)N, 1, 1, pick_block(F * Cf), 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
+    unsigned gx = (F * Cf <= 32) ? (unsigned)((N + 7) / 8) : (unsigned)N;
+    unsigned bx = (F * Cf <= 32) ? 256u : pick_block(F * Cf);
+    return (int)muLaunchKernel(fn, gx, 1, 1, bx, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }
 
 extern "C" int flash_2nd_edge_f32_launch(
@@ -74,5 +78,7 @@ extern "C" int flash_2nd_edge_f32_launch(
     char name[64]; std::snprintf(name, sizeof(name), "flash_2nd_edge_f32_l%d", lmax);
     MUfunction fn = get_fn(name); if (!fn) return -1;
     void* args[] = {&gp, &xl, &hx, &runs, &hruns, &resc, &alpha, &halpha, &dst, &dx, &druns, &dalpha, &E, &F, &Cf, &H, &xs0, &xs1, &xs2};
-    return (int)muLaunchKernel(fn, (unsigned)E, 1, 1, pick_block(F * Cf), 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
+    unsigned gx = (F * Cf <= 32) ? (unsigned)((E + 7) / 8) : (unsigned)E;
+    unsigned bx = (F * Cf <= 32) ? 256u : pick_block(F * Cf);
+    return (int)muLaunchKernel(fn, gx, 1, 1, bx, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
 }

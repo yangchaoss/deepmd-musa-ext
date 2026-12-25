@@ -36,6 +36,7 @@ done
 for name in sezm_rotate_mix sezm_grid_pair sezm_zonal_scatter; do
   "$COMPILE_MUBIN" "$OUT_DIR/${name}.mu" "$OUT_DIR/${name}.mubin" --use_fast_math
 done
+rm -f /usr/local/musa/include/assert.h
 
 # Compile .cpp -> lib*.so
 COMMON_CXXFLAGS="-O3 -std=c++17 -fPIC -shared -I$SCRIPT_DIR -I/opt/dpa-fast/musa/include"
@@ -50,5 +51,13 @@ done
   -lmusa -lmublas -ldl \
   -o "$OUT_DIR/libsezm_mixing.so"
 
-rm -f /usr/local/musa/include/assert.h
+TORCH_DIR="$(python3 -c 'import torch, os; print(os.path.dirname(torch.__file__))')"
+/opt/ub/bin/g++ -O3 -std=c++17 -fPIC -shared \
+  -I"$TORCH_DIR/include" \
+  -I"$TORCH_DIR/include/torch/csrc/api/include" \
+  "$SCRIPT_DIR/sezm_bf16_cb.cpp" \
+  -L"$TORCH_DIR/lib" -Wl,-rpath,"$TORCH_DIR/lib" \
+  -ltorch -ltorch_cpu -lc10 \
+  -o "$OUT_DIR/libsezm_bf16_cb.so"
+
 ls -la "$OUT_DIR"/*.mubin "$OUT_DIR"/libsezm_*.so

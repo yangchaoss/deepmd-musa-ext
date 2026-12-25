@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
 from . import _abi
 
@@ -65,81 +67,123 @@ def dpa4_equiv_rmsnorm_bwd(grad_out, x, balance_weight, adam_scale, expand_index
     return dx, grad_scale, dbias
 
 
-def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean):
-    dy = grad_out.contiguous()
-    x = x.contiguous()
-    scale = torch.index_select(adam_scale, 0, expand_index).contiguous()
-    mean0 = x0_mean
-    if h_dx is None and h_dscale is None and h_dbias is None:
-        return torch.zeros_like(dy), torch.zeros_like(x), torch.zeros_like(adam_scale)
+@triton.jit
+def _equiv_rmsnorm_bwd2_kernel(
+    h_dx_ptr, h_dscale_ptr, h_dbias_ptr,
+    dy_ptr, x_ptr, bw_ptr, adam_scale_ptr, exp_idx_ptr, inv_rms_ptr, mean0_ptr,
+    g_dy_ptr, g_x_ptr, g_scale_part_ptr,
+    N, D, F, C,
+    HAS_HDX: tl.constexpr, HAS_HDSCALE: tl.constexpr, HAS_HDBIAS: tl.constexpr,
+    BLOCK_D: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= N * F:
+        return
+    n = pid // F
+    f = pid % F
 
-    xc = x.clone()
-    xc[:, :1] -= mean0[:, None, :, None]
-    r = inv_rms[:, None, :, None]
+    d_offs = tl.arange(0, BLOCK_D)
+    c_offs = tl.arange(0, BLOCK_C)
+    d_mask = d_offs < D
+    c_mask = c_offs < C
+    dc_mask = d_mask[:, None] & c_mask[None, :]
+    is_d0 = (d_offs == 0)[:, None]
+
+    base_nf = n * D * F * C + f * C
+    dc_offs = base_nf + d_offs[:, None] * (F * C) + c_offs[None, :]
+
+    r = tl.load(inv_rms_ptr + pid)
     r2 = r * r
     r3 = r2 * r
     r5 = r3 * r2
-    w = balance_weight[None, :, None, None]
+    mean0 = tl.load(mean0_ptr + pid)
 
-    p_h = None
-    a = None
-    if h_dx is not None:
-        p_h = h_dx.clone()
-        p_h[:, :1] -= p_h[:, :1].mean(dim=-1, keepdim=True)
-        a = (p_h * xc * w).sum(dim=(1, 3), keepdim=True)
+    x_val = tl.load(x_ptr + dc_offs, mask=dc_mask, other=0.0)
+    xc = tl.where(is_d0, x_val - mean0, x_val)
+    dy = tl.load(dy_ptr + dc_offs, mask=dc_mask, other=0.0)
+    w = tl.load(bw_ptr + d_offs, mask=d_mask, other=0.0)[:, None]
 
-    S = scale.unsqueeze(0)
-    if p_h is not None:
-        g_dy = r * S * (p_h - r2 * a * xc)
-    else:
-        g_dy = torch.zeros_like(dy)
-    if h_dscale is not None:
-        H_s = torch.index_select(h_dscale, 0, expand_index).unsqueeze(0)
-        g_dy = g_dy + r * H_s * xc
-    else:
-        H_s = None
-    if h_dbias is not None:
-        g_dy[:, 0] = g_dy[:, 0] + h_dbias.unsqueeze(0)
+    l_idx = tl.load(exp_idx_ptr + d_offs, mask=d_mask, other=0)
+    s_offs = l_idx[:, None] * (F * C) + f * C + c_offs[None, :]
+    S = tl.load(adam_scale_ptr + s_offs, mask=dc_mask, other=0.0)
 
-    if p_h is not None:
-        g_s_exp = r * dy * (p_h - r2 * a * xc)
-        g_scale = torch.zeros_like(adam_scale)
-        g_scale.index_add_(0, expand_index, g_s_exp.sum(dim=0))
-    else:
-        g_scale = torch.zeros_like(adam_scale)
+    g_dy = tl.zeros((BLOCK_D, BLOCK_C), dtype=tl.float32)
+    p_h = tl.zeros((BLOCK_D, BLOCK_C), dtype=tl.float32)
+    a = 0.0
 
-    if p_h is None and H_s is None:
-        g_x = torch.zeros_like(x)
-    else:
-        p_v = None
-        c_dot = None
-        if H_s is not None:
-            v = dy * H_s
-            p_v = v.clone()
-            p_v[:, :1] -= p_v[:, :1].mean(dim=-1, keepdim=True)
-            c_dot = (v * xc).sum(dim=(1, 3), keepdim=True)
-        if p_h is not None:
-            u = dy * S
-            p_u = u.clone()
-            p_u[:, :1] -= p_u[:, :1].mean(dim=-1, keepdim=True)
-            dot = (u * xc).sum(dim=(1, 3), keepdim=True)
-            b_dot = (u * p_h).sum(dim=(1, 3), keepdim=True)
-            if p_v is not None:
-                g_x = (
-                    r * p_v
-                    - r3 * a * p_u
-                    - r3 * dot * w * p_h
-                    + (-r3 * (b_dot + c_dot) + 3.0 * r5 * dot * a) * w * xc
-                )
-            else:
-                g_x = (
-                    -r3 * a * p_u
-                    - r3 * dot * w * p_h
-                    + (-r3 * b_dot + 3.0 * r5 * dot * a) * w * xc
-                )
-        else:
-            g_x = r * p_v - r3 * c_dot * w * xc
+    if HAS_HDX:
+        h_dx = tl.load(h_dx_ptr + dc_offs, mask=dc_mask, other=0.0)
+        h_d0 = tl.sum(tl.where(is_d0, h_dx, 0.0), axis=0)[None, :]
+        h_mean0 = tl.sum(h_d0, axis=1)[:, None] / C
+        p_h = tl.where(is_d0, h_dx - h_mean0, h_dx)
+        a = tl.sum(p_h * xc * w)
+        term = r * (p_h - r2 * a * xc)
+        g_dy += S * term
+        g_sp_offs = pid * D * C + d_offs[:, None] * C + c_offs[None, :]
+        tl.store(g_scale_part_ptr + g_sp_offs, dy * term, mask=dc_mask)
 
+    p_v = tl.zeros((BLOCK_D, BLOCK_C), dtype=tl.float32)
+    c_dot = 0.0
+    if HAS_HDSCALE:
+        H_s = tl.load(h_dscale_ptr + s_offs, mask=dc_mask, other=0.0)
+        g_dy += r * H_s * xc
+        v = dy * H_s
+        v_d0 = tl.sum(tl.where(is_d0, v, 0.0), axis=0)[None, :]
+        v_mean0 = tl.sum(v_d0, axis=1)[:, None] / C
+        p_v = tl.where(is_d0, v - v_mean0, v)
+        c_dot = tl.sum(v * xc)
+
+    if HAS_HDBIAS:
+        hb = tl.load(h_dbias_ptr + f * C + c_offs, mask=c_mask, other=0.0)[None, :]
+        g_dy = tl.where(is_d0, g_dy + hb, g_dy)
+
+    g_x = tl.zeros((BLOCK_D, BLOCK_C), dtype=tl.float32)
+    if HAS_HDX:
+        u = dy * S
+        u_d0 = tl.sum(tl.where(is_d0, u, 0.0), axis=0)[None, :]
+        u_mean0 = tl.sum(u_d0, axis=1)[:, None] / C
+        p_u = tl.where(is_d0, u - u_mean0, u)
+        dot = tl.sum(u * xc)
+        b_dot = tl.sum(u * p_h)
+        g_x = (
+            r * p_v
+            - r3 * a * p_u
+            - r3 * dot * w * p_h
+            + (-r3 * (b_dot + c_dot) + 3.0 * r5 * dot * a) * w * xc
+        )
+    elif HAS_HDSCALE:
+        g_x = r * p_v - r3 * c_dot * w * xc
+
+    tl.store(g_dy_ptr + dc_offs, g_dy, mask=dc_mask)
+    tl.store(g_x_ptr + dc_offs, g_x, mask=dc_mask)
+
+
+def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean):
+    dy = grad_out.contiguous()
+    x = x.contiguous()
+    if h_dx is None and h_dscale is None and h_dbias is None:
+        return torch.zeros_like(dy), torch.zeros_like(x), torch.zeros_like(adam_scale)
+
+    N, D, F, C = x.shape
+    g_dy = torch.empty_like(dy)
+    g_x = torch.empty_like(x)
+    has_hdx = h_dx is not None
+    has_hds = h_dscale is not None
+    has_hdb = h_dbias is not None
+    g_sp = torch.empty((N * F, D, C), device=x.device, dtype=torch.float32) if has_hdx else dy
+    _equiv_rmsnorm_bwd2_kernel[(N * F,)](
+        h_dx.contiguous() if has_hdx else dy,
+        h_dscale.contiguous() if has_hds else dy,
+        h_dbias.contiguous() if has_hdb else dy,
+        dy, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean,
+        g_dy, g_x, g_sp,
+        N, D, F, C,
+        HAS_HDX=has_hdx, HAS_HDSCALE=has_hds, HAS_HDBIAS=has_hdb,
+        BLOCK_D=triton.next_power_of_2(D), BLOCK_C=triton.next_power_of_2(C),
+    )
+    g_scale = torch.zeros_like(adam_scale)
+    if has_hdx:
+        g_scale.index_add_(0, expand_index, g_sp.reshape(N, F, D, C).sum(dim=0).permute(1, 0, 2))
     return g_dy, g_x, g_scale
 
 

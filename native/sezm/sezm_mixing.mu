@@ -46,6 +46,43 @@ static __device__ __forceinline__ float __shfl_down_sync(unsigned mask, float v,
 template <typename scalar_t> struct acc_type { using type = float; };
 template <> struct acc_type<double> { using type = double; };
 
+struct musa_bf16_t {
+    unsigned short x;
+    __device__ __forceinline__ musa_bf16_t() = default;
+    __device__ __forceinline__ musa_bf16_t(float v) {
+        union { float f; unsigned int u; } cv;
+        cv.f = v;
+        unsigned int lsb = (cv.u >> 16) & 1u;
+        cv.u += 0x7fffu + lsb;
+        x = (unsigned short)(cv.u >> 16);
+    }
+    __device__ __forceinline__ operator float() const {
+        union { unsigned int u; float f; } cv;
+        cv.u = ((unsigned int)x) << 16;
+        return cv.f;
+    }
+};
+template <> struct acc_type<musa_bf16_t> { using type = float; };
+
+__device__ __forceinline__ float bf16_lo_f32(unsigned int w) {
+    union { unsigned int u; float f; } cv;
+    cv.u = (w & 0xffffu) << 16;
+    return cv.f;
+}
+__device__ __forceinline__ float bf16_hi_f32(unsigned int w) {
+    union { unsigned int u; float f; } cv;
+    cv.u = w & 0xffff0000u;
+    return cv.f;
+}
+__device__ __forceinline__ unsigned int f32x2_to_bf16x2(float lo, float hi) {
+    union { float f; unsigned int u; } c0, c1;
+    c0.f = lo;
+    c1.f = hi;
+    c0.u += 0x7fffu + ((c0.u >> 16) & 1u);
+    c1.u += 0x7fffu + ((c1.u >> 16) & 1u);
+    return (c0.u >> 16) | (c1.u & 0xffff0000u);
+}
+
 // Pointwise math in the accumulator type ``acc_type<scalar_t>``: float for the
 // float and bfloat16 storage types, double for the optional float64 build.
 template <typename acc_t>
@@ -129,6 +166,34 @@ __device__ __forceinline__ void mixing_final_kernel(
     bool apply_alpha) {
   (void)total;
   using acc_t = typename acc_type<scalar_t>::type;
+  if constexpr (sizeof(scalar_t) == 2) {
+    if ((row_w & 7) == 0 && (row_w >> 3) <= 64) {
+      const int row_w8 = row_w >> 3;
+      const int sub_row = threadIdx.x >> 6;
+      const int r8 = threadIdx.x & 63;
+      const long brow = (long)blockIdx.x * 4 + sub_row;
+      if (brow < n_edge * (long)n_focus && r8 < row_w8) {
+        const long be = (n_focus == 1) ? brow : (brow / n_focus);
+        const int bf = (n_focus == 1) ? 0 : (int)(brow - be * n_focus);
+        const long bfm = ((long)bf * n_edge + be) * row_w;
+        const long bem = brow * (long)row_w;
+        const acc_t ba = apply_alpha ? (acc_t)alpha[brow] : acc_t(1);
+        const uint4 uv = reinterpret_cast<const uint4*>(u + bfm)[r8];
+        const uint4 zv = reinterpret_cast<const uint4*>(z_id + bfm)[r8];
+        uint4 ov;
+        ov.x = f32x2_to_bf16x2((bf16_lo_f32(uv.x) + bf16_lo_f32(zv.x)) * ba,
+                               (bf16_hi_f32(uv.x) + bf16_hi_f32(zv.x)) * ba);
+        ov.y = f32x2_to_bf16x2((bf16_lo_f32(uv.y) + bf16_lo_f32(zv.y)) * ba,
+                               (bf16_hi_f32(uv.y) + bf16_hi_f32(zv.y)) * ba);
+        ov.z = f32x2_to_bf16x2((bf16_lo_f32(uv.z) + bf16_lo_f32(zv.z)) * ba,
+                               (bf16_hi_f32(uv.z) + bf16_hi_f32(zv.z)) * ba);
+        ov.w = f32x2_to_bf16x2((bf16_lo_f32(uv.w) + bf16_lo_f32(zv.w)) * ba,
+                               (bf16_hi_f32(uv.w) + bf16_hi_f32(zv.w)) * ba);
+        reinterpret_cast<uint4*>(out + bem)[r8] = ov;
+      }
+      return;
+    }
+  }
   const long row = blockIdx.x;
   if (row >= n_edge * (long)n_focus) {
     return;
@@ -138,6 +203,29 @@ __device__ __forceinline__ void mixing_final_kernel(
   const long fm = ((long)f * n_edge + e) * row_w;
   const long em = row * (long)row_w;
   const acc_t a = apply_alpha ? (acc_t)alpha[row] : acc_t(1);
+  if constexpr (sizeof(scalar_t) == 2) {
+    if ((row_w & 7) == 0) {
+      const int row_w8 = row_w >> 3;
+      const uint4* __restrict__ u8 = reinterpret_cast<const uint4*>(u + fm);
+      const uint4* __restrict__ z8 = reinterpret_cast<const uint4*>(z_id + fm);
+      uint4* __restrict__ o8 = reinterpret_cast<uint4*>(out + em);
+      for (int r8 = threadIdx.x; r8 < row_w8; r8 += blockDim.x) {
+        const uint4 uv = u8[r8];
+        const uint4 zv = z8[r8];
+        uint4 ov;
+        ov.x = f32x2_to_bf16x2((bf16_lo_f32(uv.x) + bf16_lo_f32(zv.x)) * a,
+                               (bf16_hi_f32(uv.x) + bf16_hi_f32(zv.x)) * a);
+        ov.y = f32x2_to_bf16x2((bf16_lo_f32(uv.y) + bf16_lo_f32(zv.y)) * a,
+                               (bf16_hi_f32(uv.y) + bf16_hi_f32(zv.y)) * a);
+        ov.z = f32x2_to_bf16x2((bf16_lo_f32(uv.z) + bf16_lo_f32(zv.z)) * a,
+                               (bf16_hi_f32(uv.z) + bf16_hi_f32(zv.z)) * a);
+        ov.w = f32x2_to_bf16x2((bf16_lo_f32(uv.w) + bf16_lo_f32(zv.w)) * a,
+                               (bf16_hi_f32(uv.w) + bf16_hi_f32(zv.w)) * a);
+        o8[r8] = ov;
+      }
+      return;
+    }
+  }
   if constexpr (sizeof(scalar_t) == 4) {
     if ((row_w & 3) == 0) {
       const int row_w4 = row_w >> 2;
@@ -415,6 +503,66 @@ __device__ __forceinline__ void mixing_2nd_final_kernel(
       return;
     }
   }
+  if constexpr (sizeof(scalar_t) == 2) {
+    if ((row_w & 7) == 0 && (row_w >> 3) <= 64) {
+      const int row_w8 = row_w >> 3;
+      const int sub_row = threadIdx.x >> 6;
+      const int r8 = threadIdx.x & 63;
+      const long row = (long)blockIdx.x * 4 + sub_row;
+      acc_t acc = acc_t(0);
+      if (row < n_edge * (long)n_focus) {
+        const long e = (n_focus == 1) ? row : (row / n_focus);
+        const int f = (n_focus == 1) ? 0 : (int)(row - e * n_focus);
+        const long fm = ((long)f * n_edge + e) * row_w;
+        const long em = row * (long)row_w;
+        const acc_t a = apply_alpha ? (acc_t)alpha[row] : acc_t(1);
+        const acc_t scale = gg_scale != nullptr ? (acc_t)gg_scale[row] : acc_t(0);
+        if (r8 < row_w8) {
+          const uint4 hv = reinterpret_cast<const uint4*>(h + fm)[r8];
+          const uint4 fv = reinterpret_cast<const uint4*>(final_buf + fm)[r8];
+          const uint4 gov = reinterpret_cast<const uint4*>(grad_out + em)[r8];
+          const uint4 xlv = reinterpret_cast<const uint4*>(x_local + em)[r8];
+          uint4 out_fb, out_ggo;
+          #define M2F_PAIR(PX, OUT_FB_F, OUT_GGO_F, OUT_GXL_F) do { \
+            float h0 = bf16_lo_f32(hv.PX) + bf16_lo_f32(fv.PX); \
+            float h1 = bf16_hi_f32(hv.PX) + bf16_hi_f32(fv.PX); \
+            float g0 = bf16_lo_f32(gov.PX), g1 = bf16_hi_f32(gov.PX); \
+            acc += h0 * g0 + h1 * g1; \
+            OUT_FB_F = f32x2_to_bf16x2(g0 * a, g1 * a); \
+            OUT_GGO_F = f32x2_to_bf16x2(h0 * a + scale * bf16_lo_f32(xlv.PX), \
+                                        h1 * a + scale * bf16_hi_f32(xlv.PX)); \
+            if (grad_x_local_out != nullptr) { \
+              OUT_GXL_F = f32x2_to_bf16x2(scale * g0, scale * g1); \
+            } \
+          } while (0)
+          uint4 out_gxl;
+          M2F_PAIR(x, out_fb.x, out_ggo.x, out_gxl.x);
+          M2F_PAIR(y, out_fb.y, out_ggo.y, out_gxl.y);
+          M2F_PAIR(z, out_fb.z, out_ggo.z, out_gxl.z);
+          M2F_PAIR(w, out_fb.w, out_ggo.w, out_gxl.w);
+          #undef M2F_PAIR
+          reinterpret_cast<uint4*>(final_buf + fm)[r8] = out_fb;
+          reinterpret_cast<uint4*>(grad_grad_out + em)[r8] = out_ggo;
+          if (grad_x_local_out != nullptr) {
+            reinterpret_cast<uint4*>(grad_x_local_out + em)[r8] = out_gxl;
+          }
+        }
+      }
+      if (!apply_alpha) return;
+      __shared__ acc_t warp_sums[8];
+      for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+      }
+      if ((threadIdx.x & 31) == 0) {
+        warp_sums[threadIdx.x >> 5] = acc;
+      }
+      __syncthreads();
+      if (r8 == 0 && row < n_edge * (long)n_focus) {
+        grad_alpha_in[row] = warp_sums[sub_row * 2] + warp_sums[sub_row * 2 + 1];
+      }
+      return;
+    }
+  }
   const long row = blockIdx.x;
   if (row >= n_edge * (long)n_focus) {
     return;
@@ -471,15 +619,68 @@ __device__ __forceinline__ void mixing_2nd_final_kernel(
       }
     }
   } else {
-    for (int r = threadIdx.x; r < row_w; r += blockDim.x) {
-      const acc_t hb = (acc_t)h[fm + r] + (acc_t)final_buf[fm + r];
-      const acc_t go = (acc_t)grad_out[em + r];
-      acc += hb * go;
-      final_buf[fm + r] = (scalar_t)(go * a);
-      const acc_t init = (acc_t)(scalar_t)(scale * (acc_t)x_local[em + r]);
-      grad_grad_out[em + r] = (scalar_t)(hb * a + init);
-      if (grad_x_local_out != nullptr) {
-        grad_x_local_out[em + r] = (scalar_t)(scale * go);
+    if constexpr (sizeof(scalar_t) == 2) {
+      if ((row_w & 7) == 0) {
+        const int row_w8 = row_w >> 3;
+        const uint4* __restrict__ h8 = reinterpret_cast<const uint4*>(h + fm);
+        uint4* __restrict__ fb8 = reinterpret_cast<uint4*>(final_buf + fm);
+        const uint4* __restrict__ go8 = reinterpret_cast<const uint4*>(grad_out + em);
+        const uint4* __restrict__ xl8 = reinterpret_cast<const uint4*>(x_local + em);
+        uint4* __restrict__ ggo8 = reinterpret_cast<uint4*>(grad_grad_out + em);
+        uint4* __restrict__ gxl8 = grad_x_local_out != nullptr ? reinterpret_cast<uint4*>(grad_x_local_out + em) : nullptr;
+        for (int r8 = threadIdx.x; r8 < row_w8; r8 += blockDim.x) {
+          const uint4 hv = h8[r8];
+          const uint4 fv = fb8[r8];
+          const uint4 gov = go8[r8];
+          const uint4 xlv = xl8[r8];
+          uint4 out_fb, out_ggo, out_gxl;
+          #define M2F_LPAIR(PX, OUT_FB_F, OUT_GGO_F, OUT_GXL_F) do { \
+            float h0 = bf16_lo_f32(hv.PX) + bf16_lo_f32(fv.PX); \
+            float h1 = bf16_hi_f32(hv.PX) + bf16_hi_f32(fv.PX); \
+            float g0 = bf16_lo_f32(gov.PX), g1 = bf16_hi_f32(gov.PX); \
+            acc += h0 * g0 + h1 * g1; \
+            OUT_FB_F = f32x2_to_bf16x2(g0 * a, g1 * a); \
+            OUT_GGO_F = f32x2_to_bf16x2(h0 * a + scale * bf16_lo_f32(xlv.PX), \
+                                        h1 * a + scale * bf16_hi_f32(xlv.PX)); \
+            if (gxl8 != nullptr) { \
+              OUT_GXL_F = f32x2_to_bf16x2(scale * g0, scale * g1); \
+            } \
+          } while (0)
+          M2F_LPAIR(x, out_fb.x, out_ggo.x, out_gxl.x);
+          M2F_LPAIR(y, out_fb.y, out_ggo.y, out_gxl.y);
+          M2F_LPAIR(z, out_fb.z, out_ggo.z, out_gxl.z);
+          M2F_LPAIR(w, out_fb.w, out_ggo.w, out_gxl.w);
+          #undef M2F_LPAIR
+          fb8[r8] = out_fb;
+          ggo8[r8] = out_ggo;
+          if (gxl8 != nullptr) {
+            gxl8[r8] = out_gxl;
+          }
+        }
+      } else {
+        for (int r = threadIdx.x; r < row_w; r += blockDim.x) {
+          const acc_t hb = (acc_t)h[fm + r] + (acc_t)final_buf[fm + r];
+          const acc_t go = (acc_t)grad_out[em + r];
+          acc += hb * go;
+          final_buf[fm + r] = (scalar_t)(go * a);
+          const acc_t init = (acc_t)(scalar_t)(scale * (acc_t)x_local[em + r]);
+          grad_grad_out[em + r] = (scalar_t)(hb * a + init);
+          if (grad_x_local_out != nullptr) {
+            grad_x_local_out[em + r] = (scalar_t)(scale * go);
+          }
+        }
+      }
+    } else {
+      for (int r = threadIdx.x; r < row_w; r += blockDim.x) {
+        const acc_t hb = (acc_t)h[fm + r] + (acc_t)final_buf[fm + r];
+        const acc_t go = (acc_t)grad_out[em + r];
+        acc += hb * go;
+        final_buf[fm + r] = (scalar_t)(go * a);
+        const acc_t init = (acc_t)(scalar_t)(scale * (acc_t)x_local[em + r]);
+        grad_grad_out[em + r] = (scalar_t)(hb * a + init);
+        if (grad_x_local_out != nullptr) {
+          grad_x_local_out[em + r] = (scalar_t)(scale * go);
+        }
       }
     }
   }
@@ -525,6 +726,54 @@ __device__ __forceinline__ void mixing_entry_bwd_kernel(
     int row_w,
     bool apply_alpha) {
   using acc_t = typename acc_type<scalar_t>::type;
+  if constexpr (sizeof(scalar_t) == 2) {
+    if ((row_w & 7) == 0 && (row_w >> 3) <= 64) {
+      const int row_w8 = row_w >> 3;
+      const int sub_row = threadIdx.x >> 6;
+      const int r8 = threadIdx.x & 63;
+      const long row = (long)blockIdx.x * 4 + sub_row;
+      acc_t acc = acc_t(0);
+      if (row < n_edge * (long)n_focus && r8 < row_w8) {
+        const long e = (n_focus == 1) ? row : (row / n_focus);
+        const int f = (n_focus == 1) ? 0 : (int)(row - e * n_focus);
+        const long em = row * (long)row_w;
+        const long fm = ((long)f * n_edge + e) * row_w;
+        const acc_t a = apply_alpha ? (acc_t)alpha[row] : acc_t(1);
+        const uint4 gov = reinterpret_cast<const uint4*>(grad_out + em)[r8];
+        uint4 gfv;
+        float g0x = bf16_lo_f32(gov.x), g1x = bf16_hi_f32(gov.x);
+        float g0y = bf16_lo_f32(gov.y), g1y = bf16_hi_f32(gov.y);
+        float g0z = bf16_lo_f32(gov.z), g1z = bf16_hi_f32(gov.z);
+        float g0w = bf16_lo_f32(gov.w), g1w = bf16_hi_f32(gov.w);
+        gfv.x = f32x2_to_bf16x2(g0x * a, g1x * a);
+        gfv.y = f32x2_to_bf16x2(g0y * a, g1y * a);
+        gfv.z = f32x2_to_bf16x2(g0z * a, g1z * a);
+        gfv.w = f32x2_to_bf16x2(g0w * a, g1w * a);
+        reinterpret_cast<uint4*>(g_focus + fm)[r8] = gfv;
+        if (apply_alpha) {
+          const uint4 xlv = reinterpret_cast<const uint4*>(x_local + em)[r8];
+          acc = g0x * bf16_lo_f32(xlv.x) + g1x * bf16_hi_f32(xlv.x)
+              + g0y * bf16_lo_f32(xlv.y) + g1y * bf16_hi_f32(xlv.y)
+              + g0z * bf16_lo_f32(xlv.z) + g1z * bf16_hi_f32(xlv.z)
+              + g0w * bf16_lo_f32(xlv.w) + g1w * bf16_hi_f32(xlv.w);
+        }
+      }
+      if (!apply_alpha) return;
+      __shared__ acc_t warp_sums[8];
+      for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+      }
+      if ((threadIdx.x & 31) == 0) {
+        warp_sums[threadIdx.x >> 5] = acc;
+      }
+      __syncthreads();
+      if (r8 == 0 && row < n_edge * (long)n_focus) {
+        const acc_t a = (acc_t)alpha[row];
+        grad_alpha[row] = (warp_sums[sub_row * 2] + warp_sums[sub_row * 2 + 1]) / a;
+      }
+      return;
+    }
+  }
   const long row = blockIdx.x;
   if (row >= n_edge * (long)n_focus) {
     return;
@@ -561,11 +810,48 @@ __device__ __forceinline__ void mixing_entry_bwd_kernel(
       }
     }
   } else {
-    for (int r = threadIdx.x; r < row_w; r += blockDim.x) {
-      const acc_t go = (acc_t)grad_out[em + r];
-      g_focus[fm + r] = (scalar_t)(go * a);
-      if (apply_alpha) {
-        acc += go * (acc_t)x_local[em + r];
+    if constexpr (sizeof(scalar_t) == 2) {
+      if ((row_w & 7) == 0) {
+        const int row_w8 = row_w >> 3;
+        const uint4* __restrict__ go8 = reinterpret_cast<const uint4*>(grad_out + em);
+        const uint4* __restrict__ xl8 = reinterpret_cast<const uint4*>(x_local + em);
+        uint4* __restrict__ gf8 = reinterpret_cast<uint4*>(g_focus + fm);
+        for (int r8 = threadIdx.x; r8 < row_w8; r8 += blockDim.x) {
+          const uint4 gov = go8[r8];
+          uint4 gfv;
+          float g0x = bf16_lo_f32(gov.x), g1x = bf16_hi_f32(gov.x);
+          float g0y = bf16_lo_f32(gov.y), g1y = bf16_hi_f32(gov.y);
+          float g0z = bf16_lo_f32(gov.z), g1z = bf16_hi_f32(gov.z);
+          float g0w = bf16_lo_f32(gov.w), g1w = bf16_hi_f32(gov.w);
+          gfv.x = f32x2_to_bf16x2(g0x * a, g1x * a);
+          gfv.y = f32x2_to_bf16x2(g0y * a, g1y * a);
+          gfv.z = f32x2_to_bf16x2(g0z * a, g1z * a);
+          gfv.w = f32x2_to_bf16x2(g0w * a, g1w * a);
+          gf8[r8] = gfv;
+          if (apply_alpha) {
+            const uint4 xlv = xl8[r8];
+            acc += g0x * bf16_lo_f32(xlv.x) + g1x * bf16_hi_f32(xlv.x)
+                 + g0y * bf16_lo_f32(xlv.y) + g1y * bf16_hi_f32(xlv.y)
+                 + g0z * bf16_lo_f32(xlv.z) + g1z * bf16_hi_f32(xlv.z)
+                 + g0w * bf16_lo_f32(xlv.w) + g1w * bf16_hi_f32(xlv.w);
+          }
+        }
+      } else {
+        for (int r = threadIdx.x; r < row_w; r += blockDim.x) {
+          const acc_t go = (acc_t)grad_out[em + r];
+          g_focus[fm + r] = (scalar_t)(go * a);
+          if (apply_alpha) {
+            acc += go * (acc_t)x_local[em + r];
+          }
+        }
+      }
+    } else {
+      for (int r = threadIdx.x; r < row_w; r += blockDim.x) {
+        const acc_t go = (acc_t)grad_out[em + r];
+        g_focus[fm + r] = (scalar_t)(go * a);
+        if (apply_alpha) {
+          acc += go * (acc_t)x_local[em + r];
+        }
       }
     }
   }
@@ -692,6 +978,362 @@ extern "C" __global__ void mixing_entry_bwd_f32(
     int row_w,
     bool apply_alpha) {
     mixing_entry_bwd_kernel<float>(grad_out, x_local, alpha, g_focus, grad_alpha, n_edge, n_focus, row_w, apply_alpha);
+}
+
+extern "C" __global__ void mixing_gate_fwd_bf16(
+    const musa_bf16_t* __restrict__ u,
+    const musa_bf16_t* __restrict__ z,
+    const musa_bf16_t* __restrict__ gate_logit,
+    musa_bf16_t* __restrict__ u_next,
+    long total,
+    int lmax,
+    int cf) {
+    mixing_gate_fwd_kernel<musa_bf16_t>(u, z, gate_logit, u_next, total, lmax, cf);
+}
+
+extern "C" __global__ void mixing_final_bf16(
+    const musa_bf16_t* __restrict__ u,
+    const musa_bf16_t* __restrict__ z_id,
+    const float* __restrict__ alpha,
+    musa_bf16_t* __restrict__ out,
+    long total,
+    long n_edge,
+    int n_focus,
+    int row_w,
+    bool apply_alpha) {
+    mixing_final_kernel<musa_bf16_t>(u, z_id, alpha, out, total, n_edge, n_focus, row_w, apply_alpha);
+}
+
+extern "C" __global__ void mixing_gate_bwd_bf16_p1(
+    musa_bf16_t* __restrict__ g,
+    const musa_bf16_t* __restrict__ z,
+    musa_bf16_t* __restrict__ gate_logit,
+    const musa_bf16_t* __restrict__ u_next,
+    const musa_bf16_t* __restrict__ grad_u_up,
+    const musa_bf16_t* __restrict__ grad_z_up,
+    musa_bf16_t* __restrict__ gz,
+    musa_bf16_t* __restrict__ glogit,
+    musa_bf16_t* __restrict__ u_prev,
+    long total,
+    int lmax,
+    int cf) {
+    mixing_gate_bwd_kernel<musa_bf16_t, true>(g, z, gate_logit, u_next, grad_u_up, grad_z_up, gz, glogit, u_prev, total, lmax, cf);
+}
+
+extern "C" __global__ void mixing_gate_bwd_bf16_p0(
+    musa_bf16_t* __restrict__ g,
+    const musa_bf16_t* __restrict__ z,
+    musa_bf16_t* __restrict__ gate_logit,
+    const musa_bf16_t* __restrict__ u_next,
+    const musa_bf16_t* __restrict__ grad_u_up,
+    const musa_bf16_t* __restrict__ grad_z_up,
+    musa_bf16_t* __restrict__ gz,
+    musa_bf16_t* __restrict__ glogit,
+    musa_bf16_t* __restrict__ u_prev,
+    long total,
+    int lmax,
+    int cf) {
+    mixing_gate_bwd_kernel<musa_bf16_t, false>(g, z, gate_logit, u_next, grad_u_up, grad_z_up, gz, glogit, u_prev, total, lmax, cf);
+}
+
+extern "C" __global__ void mixing_2nd_gate_bf16(
+    const musa_bf16_t* __restrict__ hz,
+    musa_bf16_t* __restrict__ hq_eff,
+    const musa_bf16_t* __restrict__ g,
+    const musa_bf16_t* __restrict__ z,
+    const musa_bf16_t* __restrict__ gate_logit,
+    musa_bf16_t* __restrict__ grad_gz_up,
+    musa_bf16_t* __restrict__ head,
+    musa_bf16_t* __restrict__ dz,
+    musa_bf16_t* __restrict__ dq,
+    long total,
+    int lmax,
+    int cf) {
+    mixing_2nd_gate_kernel<musa_bf16_t>(hz, hq_eff, g, z, gate_logit, grad_gz_up, head, dz, dq, total, lmax, cf);
+}
+
+extern "C" __global__ void mixing_2nd_final_bf16(
+    const musa_bf16_t* __restrict__ h,
+    musa_bf16_t* __restrict__ final_buf,
+    const musa_bf16_t* __restrict__ grad_out,
+    const musa_bf16_t* __restrict__ x_local,
+    const float* __restrict__ alpha,
+    const musa_bf16_t* __restrict__ gg_scale,
+    musa_bf16_t* __restrict__ grad_grad_out,
+    musa_bf16_t* __restrict__ grad_x_local_out,
+    float* __restrict__ grad_alpha_in,
+    long n_edge,
+    int n_focus,
+    int row_w,
+    bool apply_alpha) {
+    mixing_2nd_final_kernel<musa_bf16_t>(h, final_buf, grad_out, x_local, alpha, gg_scale, grad_grad_out, grad_x_local_out, grad_alpha_in, n_edge, n_focus, row_w, apply_alpha);
+}
+
+extern "C" __global__ void mixing_entry_bwd_bf16(
+    const musa_bf16_t* __restrict__ grad_out,
+    const musa_bf16_t* __restrict__ x_local,
+    const float* __restrict__ alpha,
+    musa_bf16_t* __restrict__ g_focus,
+    float* __restrict__ grad_alpha,
+    long n_edge,
+    int n_focus,
+    int row_w,
+    bool apply_alpha) {
+    mixing_entry_bwd_kernel<musa_bf16_t>(grad_out, x_local, alpha, g_focus, grad_alpha, n_edge, n_focus, row_w, apply_alpha);
+}
+
+extern "C" __global__ void mixing_final_f1_noalpha_f32(
+    const float* __restrict__ u,
+    const float* __restrict__ z_id,
+    float* __restrict__ out,
+    long total4) {
+  const long tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= total4) return;
+  const float4 a = reinterpret_cast<const float4*>(u)[tid];
+  const float4 b = reinterpret_cast<const float4*>(z_id)[tid];
+  float4 r;
+  r.x = a.x + b.x; r.y = a.y + b.y; r.z = a.z + b.z; r.w = a.w + b.w;
+  reinterpret_cast<float4*>(out)[tid] = r;
+}
+
+extern "C" __global__ void mixing_final_f1_noalpha_bf16(
+    const musa_bf16_t* __restrict__ u,
+    const musa_bf16_t* __restrict__ z_id,
+    musa_bf16_t* __restrict__ out,
+    long total8) {
+  const long tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= total8) return;
+  const uint4 uv = reinterpret_cast<const uint4*>(u)[tid];
+  const uint4 zv = reinterpret_cast<const uint4*>(z_id)[tid];
+  uint4 ov;
+  ov.x = f32x2_to_bf16x2(bf16_lo_f32(uv.x) + bf16_lo_f32(zv.x),
+                         bf16_hi_f32(uv.x) + bf16_hi_f32(zv.x));
+  ov.y = f32x2_to_bf16x2(bf16_lo_f32(uv.y) + bf16_lo_f32(zv.y),
+                         bf16_hi_f32(uv.y) + bf16_hi_f32(zv.y));
+  ov.z = f32x2_to_bf16x2(bf16_lo_f32(uv.z) + bf16_lo_f32(zv.z),
+                         bf16_hi_f32(uv.z) + bf16_hi_f32(zv.z));
+  ov.w = f32x2_to_bf16x2(bf16_lo_f32(uv.w) + bf16_lo_f32(zv.w),
+                         bf16_hi_f32(uv.w) + bf16_hi_f32(zv.w));
+  reinterpret_cast<uint4*>(out)[tid] = ov;
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ void mixing_gate_fwd_fe_impl(
+    const scalar_t* __restrict__ u,
+    const scalar_t* __restrict__ z,
+    const scalar_t* __restrict__ gate_logit,
+    scalar_t* __restrict__ u_next,
+    int lmax,
+    int cf) {
+  using acc_t = typename acc_type<scalar_t>::type;
+  const long fe = (long)blockIdx.x;
+  const int t = threadIdx.x;
+  const int c = (cf == 32) ? (t & 31) : (t % cf);
+  const int slot = (cf == 32) ? (t >> 5) : (t / cf);
+  const int row_w = (3 * lmax + 1) * cf;
+  const long base = fe * row_w;
+  if (slot == 0) {
+    const acc_t zs = (acc_t)z[base + c];
+    u_next[base + c] = (scalar_t)((acc_t)u[base + c] + zs * sigmoid_a(zs));
+    return;
+  }
+  const int g = slot - 1;
+  const acc_t sg = sigmoid_a((acc_t)gate_logit[fe * (long)(lmax * cf) + g * cf + c]);
+  const long r0 = base + (long)(1 + g) * cf + c;
+  const long rn = base + (long)(lmax + 1 + g) * cf + c;
+  const long rp = base + (long)(2 * lmax + 1 + g) * cf + c;
+  u_next[r0] = (scalar_t)((acc_t)u[r0] + (acc_t)z[r0] * sg);
+  u_next[rn] = (scalar_t)((acc_t)u[rn] + (acc_t)z[rn] * sg);
+  u_next[rp] = (scalar_t)((acc_t)u[rp] + (acc_t)z[rp] * sg);
+}
+
+extern "C" __global__ void mixing_gate_fwd_fe_f32(
+    const float* __restrict__ u, const float* __restrict__ z,
+    const float* __restrict__ gate_logit, float* __restrict__ u_next,
+    int lmax, int cf) {
+  mixing_gate_fwd_fe_impl<float>(u, z, gate_logit, u_next, lmax, cf);
+}
+
+extern "C" __global__ void mixing_gate_fwd_fe_bf16(
+    const musa_bf16_t* __restrict__ u, const musa_bf16_t* __restrict__ z,
+    const musa_bf16_t* __restrict__ gate_logit, musa_bf16_t* __restrict__ u_next,
+    int lmax, int cf) {
+  mixing_gate_fwd_fe_impl<musa_bf16_t>(u, z, gate_logit, u_next, lmax, cf);
+}
+
+template <typename scalar_t, bool preserve_gate_logit>
+__device__ __forceinline__ void mixing_gate_bwd_fe_impl(
+    scalar_t* __restrict__ g,
+    const scalar_t* __restrict__ z,
+    scalar_t* __restrict__ gate_logit,
+    const scalar_t* __restrict__ u_next,
+    const scalar_t* __restrict__ grad_u_up,
+    const scalar_t* __restrict__ grad_z_up,
+    scalar_t* __restrict__ gz,
+    scalar_t* __restrict__ glogit,
+    scalar_t* __restrict__ u_prev,
+    int lmax,
+    int cf) {
+  using acc_t = typename acc_type<scalar_t>::type;
+  const long fe = (long)blockIdx.x;
+  const int t = threadIdx.x;
+  const int c = (cf == 32) ? (t & 31) : (t % cf);
+  const int slot = (cf == 32) ? (t >> 5) : (t / cf);
+  const int row_w = (3 * lmax + 1) * cf;
+  const long base = fe * row_w;
+  if (slot == 0) {
+    const long idx = base + c;
+    const acc_t zs = (acc_t)z[idx];
+    acc_t gs = (acc_t)g[idx];
+    if (grad_u_up != nullptr) {
+      const scalar_t merged = (scalar_t)(gs + (acc_t)grad_u_up[idx]);
+      g[idx] = merged;
+      gs = (acc_t)merged;
+    }
+    const acc_t s0 = sigmoid_a(zs);
+    scalar_t gzs = (scalar_t)(gs * silu_grad_a(zs, s0));
+    if (grad_z_up != nullptr) {
+      gzs = (scalar_t)((acc_t)gzs + (acc_t)grad_z_up[idx]);
+    }
+    gz[idx] = gzs;
+    if (u_prev != nullptr) {
+      u_prev[idx] = (scalar_t)((acc_t)u_next[idx] - zs * s0);
+    }
+    return;
+  }
+  const int gi = slot - 1;
+  const long q_idx = fe * (long)(lmax * cf) + gi * cf + c;
+  const acc_t sg = sigmoid_a((acc_t)gate_logit[q_idx]);
+  const long r0 = base + (long)(1 + gi) * cf + c;
+  const long rn = base + (long)(lmax + 1 + gi) * cf + c;
+  const long rp = base + (long)(2 * lmax + 1 + gi) * cf + c;
+  acc_t g0 = (acc_t)g[r0], gn = (acc_t)g[rn], gp = (acc_t)g[rp];
+  if (grad_u_up != nullptr) {
+    const scalar_t m0 = (scalar_t)(g0 + (acc_t)grad_u_up[r0]);
+    const scalar_t mn = (scalar_t)(gn + (acc_t)grad_u_up[rn]);
+    const scalar_t mp = (scalar_t)(gp + (acc_t)grad_u_up[rp]);
+    g[r0] = m0; g[rn] = mn; g[rp] = mp;
+    g0 = (acc_t)m0; gn = (acc_t)mn; gp = (acc_t)mp;
+  }
+  const acc_t z0 = (acc_t)z[r0], zn = (acc_t)z[rn], zp = (acc_t)z[rp];
+  scalar_t gz0 = (scalar_t)(g0 * sg), gzn = (scalar_t)(gn * sg), gzp = (scalar_t)(gp * sg);
+  if (grad_z_up != nullptr) {
+    gz0 = (scalar_t)((acc_t)gz0 + (acc_t)grad_z_up[r0]);
+    gzn = (scalar_t)((acc_t)gzn + (acc_t)grad_z_up[rn]);
+    gzp = (scalar_t)((acc_t)gzp + (acc_t)grad_z_up[rp]);
+  }
+  gz[r0] = gz0; gz[rn] = gzn; gz[rp] = gzp;
+  if (u_prev != nullptr) {
+    u_prev[r0] = (scalar_t)((acc_t)u_next[r0] - z0 * sg);
+    u_prev[rn] = (scalar_t)((acc_t)u_next[rn] - zn * sg);
+    u_prev[rp] = (scalar_t)((acc_t)u_next[rp] - zp * sg);
+  }
+  const scalar_t grad_logit = (scalar_t)(((g0 * z0 + gn * zn + gp * zp) * sg) * (acc_t(1) - sg));
+  if constexpr (preserve_gate_logit) {
+    glogit[q_idx] = grad_logit;
+  } else {
+    gate_logit[q_idx] = grad_logit;
+  }
+}
+
+extern "C" __global__ void mixing_gate_bwd_fe_f32_p0(
+    float* g, const float* z, float* gate_logit, const float* u_next,
+    const float* grad_u_up, const float* grad_z_up, float* gz, float* glogit, float* u_prev,
+    int lmax, int cf) {
+  mixing_gate_bwd_fe_impl<float, false>(g, z, gate_logit, u_next, grad_u_up, grad_z_up, gz, glogit, u_prev, lmax, cf);
+}
+extern "C" __global__ void mixing_gate_bwd_fe_f32_p1(
+    float* g, const float* z, float* gate_logit, const float* u_next,
+    const float* grad_u_up, const float* grad_z_up, float* gz, float* glogit, float* u_prev,
+    int lmax, int cf) {
+  mixing_gate_bwd_fe_impl<float, true>(g, z, gate_logit, u_next, grad_u_up, grad_z_up, gz, glogit, u_prev, lmax, cf);
+}
+extern "C" __global__ void mixing_gate_bwd_fe_bf16_p0(
+    musa_bf16_t* g, const musa_bf16_t* z, musa_bf16_t* gate_logit, const musa_bf16_t* u_next,
+    const musa_bf16_t* grad_u_up, const musa_bf16_t* grad_z_up, musa_bf16_t* gz, musa_bf16_t* glogit, musa_bf16_t* u_prev,
+    int lmax, int cf) {
+  mixing_gate_bwd_fe_impl<musa_bf16_t, false>(g, z, gate_logit, u_next, grad_u_up, grad_z_up, gz, glogit, u_prev, lmax, cf);
+}
+extern "C" __global__ void mixing_gate_bwd_fe_bf16_p1(
+    musa_bf16_t* g, const musa_bf16_t* z, musa_bf16_t* gate_logit, const musa_bf16_t* u_next,
+    const musa_bf16_t* grad_u_up, const musa_bf16_t* grad_z_up, musa_bf16_t* gz, musa_bf16_t* glogit, musa_bf16_t* u_prev,
+    int lmax, int cf) {
+  mixing_gate_bwd_fe_impl<musa_bf16_t, true>(g, z, gate_logit, u_next, grad_u_up, grad_z_up, gz, glogit, u_prev, lmax, cf);
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ void mixing_2nd_gate_fe_impl(
+    const scalar_t* __restrict__ hz,
+    scalar_t* __restrict__ hq_eff,
+    const scalar_t* __restrict__ g,
+    const scalar_t* __restrict__ z,
+    const scalar_t* __restrict__ gate_logit,
+    scalar_t* __restrict__ grad_gz_up,
+    scalar_t* __restrict__ head,
+    scalar_t* __restrict__ dz,
+    scalar_t* __restrict__ dq,
+    int lmax,
+    int cf) {
+  using acc_t = typename acc_type<scalar_t>::type;
+  const long fe = (long)blockIdx.x;
+  const int t = threadIdx.x;
+  const int c = (cf == 32) ? (t & 31) : (t % cf);
+  const int slot = (cf == 32) ? (t >> 5) : (t / cf);
+  const int row_w = (3 * lmax + 1) * cf;
+  const long base = fe * row_w;
+  if (slot == 0) {
+    const long idx = base + c;
+    const acc_t zs = (acc_t)z[idx];
+    const acc_t gs = (acc_t)g[idx];
+    const acc_t hzs = (acc_t)hz[idx];
+    const acc_t s0 = sigmoid_a(zs);
+    if (grad_gz_up != nullptr) grad_gz_up[idx] = hz[idx];
+    head[idx] = (scalar_t)((acc_t)head[idx] + hzs * silu_grad_a(zs, s0));
+    dz[idx] = (scalar_t)(hzs * gs * silu_grad2_a(zs, s0));
+    return;
+  }
+  const int gi = slot - 1;
+  const long q_idx = fe * (long)(lmax * cf) + gi * cf + c;
+  const acc_t sg = sigmoid_a((acc_t)gate_logit[q_idx]);
+  const acc_t d_sig = sg * (acc_t(1) - sg);
+  const acc_t dd_sig = d_sig * (acc_t(1) - acc_t(2) * sg);
+  const acc_t hq = (acc_t)hq_eff[q_idx];
+  const acc_t w = hq * d_sig;
+  const long r0 = base + (long)(1 + gi) * cf + c;
+  const long rn = base + (long)(lmax + 1 + gi) * cf + c;
+  const long rp = base + (long)(2 * lmax + 1 + gi) * cf + c;
+  const acc_t g0 = (acc_t)g[r0], gn = (acc_t)g[rn], gp = (acc_t)g[rp];
+  const acc_t z0 = (acc_t)z[r0], zn = (acc_t)z[rn], zp = (acc_t)z[rp];
+  const acc_t h0 = (acc_t)hz[r0], hn = (acc_t)hz[rn], hp = (acc_t)hz[rp];
+  if (grad_gz_up != nullptr) {
+    grad_gz_up[r0] = hz[r0]; grad_gz_up[rn] = hz[rn]; grad_gz_up[rp] = hz[rp];
+  }
+  const acc_t sum_gz = g0 * z0 + gn * zn + gp * zp;
+  const acc_t sum_hg = h0 * g0 + hn * gn + hp * gp;
+  hq_eff[q_idx] = (scalar_t)((sum_gz * sg) * (acc_t(1) - sg));
+  dq[q_idx] = (scalar_t)(sum_hg * d_sig + hq * sum_gz * dd_sig);
+  head[r0] = (scalar_t)((acc_t)head[r0] + h0 * sg + w * z0);
+  head[rn] = (scalar_t)((acc_t)head[rn] + hn * sg + w * zn);
+  head[rp] = (scalar_t)((acc_t)head[rp] + hp * sg + w * zp);
+  dz[r0] = (scalar_t)(w * g0); dz[rn] = (scalar_t)(w * gn); dz[rp] = (scalar_t)(w * gp);
+}
+
+extern "C" __global__ void mixing_2nd_gate_fe_f32(
+    const float* __restrict__ hz, float* __restrict__ hq_eff,
+    const float* __restrict__ g, const float* __restrict__ z,
+    const float* __restrict__ gate_logit, float* __restrict__ grad_gz_up,
+    float* __restrict__ head, float* __restrict__ dz, float* __restrict__ dq,
+    int lmax, int cf) {
+  mixing_2nd_gate_fe_impl<float>(hz, hq_eff, g, z, gate_logit, grad_gz_up, head, dz, dq, lmax, cf);
+}
+
+extern "C" __global__ void mixing_2nd_gate_fe_bf16(
+    const musa_bf16_t* __restrict__ hz, musa_bf16_t* __restrict__ hq_eff,
+    const musa_bf16_t* __restrict__ g, const musa_bf16_t* __restrict__ z,
+    const musa_bf16_t* __restrict__ gate_logit, musa_bf16_t* __restrict__ grad_gz_up,
+    musa_bf16_t* __restrict__ head, musa_bf16_t* __restrict__ dz, musa_bf16_t* __restrict__ dq,
+    int lmax, int cf) {
+  mixing_2nd_gate_fe_impl<musa_bf16_t>(hz, hq_eff, g, z, gate_logit, grad_gz_up, head, dz, dq, lmax, cf);
 }
 
 

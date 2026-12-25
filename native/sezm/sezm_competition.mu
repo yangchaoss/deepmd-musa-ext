@@ -110,20 +110,23 @@ extern "C" __global__ void competition_bwd_f32(
     double norm_eps) {
   const long edge = blockIdx.x;
   if (edge >= n_edge) return;
-  __shared__ double gl_shared[kMaxFocus];
-  __shared__ double r_shared[kMaxFocus];
-  __shared__ double s_shared[kMaxFocus];
+  const float inv_tau_f = (float)inv_tau;
+  const float ls_f = (float)label_smoothing;
+  const float eps_f = (float)norm_eps;
+  __shared__ float gl_shared[kMaxFocus];
+  __shared__ float r_shared[kMaxFocus];
+  __shared__ float s_shared[kMaxFocus];
   if (norm_scale != nullptr) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int n_warps = (int)(blockDim.x >> 5);
     for (int focus = warp; focus < n_focus; focus += n_warps) {
       const float* gate = u0 + ((long)focus * n_edge + edge) * row_w;
-      double dot = 0.0;
-      double sq = 0.0;
+      float dot = 0.0f;
+      float sq = 0.0f;
       for (int channel = lane; channel < cf; channel += 32) {
-        const double v = (double)gate[channel];
-        dot += v * (double)norm_scale[(long)focus * cf + channel] * (double)w_fc[channel * n_focus + focus];
+        const float v = gate[channel];
+        dot += v * norm_scale[(long)focus * cf + channel] * w_fc[channel * n_focus + focus];
         sq += v * v;
       }
       for (int offset = 16; offset > 0; offset >>= 1) {
@@ -131,31 +134,32 @@ extern "C" __global__ void competition_bwd_f32(
         sq += __shfl_down_sync(0xffffffff, sq, offset);
       }
       if (lane == 0) {
-        r_shared[focus] = dpa_rsqrt(sq / (double)cf + norm_eps);
+        r_shared[focus] = rsqrtf(sq / (float)cf + eps_f);
         s_shared[focus] = dot;
       }
     }
     __syncthreads();
   }
   if (threadIdx.x == 0) {
-    double p[kMaxFocus];
-    double ga[kMaxFocus];
-    double ga_mean = 0.0;
-    const double smooth_scale = 1.0 - label_smoothing;
+    float p[kMaxFocus];
+    float ga[kMaxFocus];
+    float ga_mean = 0.0f;
+    const float smooth_scale = 1.0f - ls_f;
     for (int focus = 0; focus < n_focus; ++focus) {
       const long row = edge * (long)n_focus + focus;
-      p[focus] = dpa_fmax(((double)alpha[row] - label_smoothing / (double)n_focus) / smooth_scale, 0.0);
-      ga[focus] = (double)grad_alpha_mix[row] * smooth_scale;
+      const float pv = (alpha[row] - ls_f / (float)n_focus) / smooth_scale;
+      p[focus] = pv > 0.0f ? pv : 0.0f;
+      ga[focus] = grad_alpha_mix[row] * smooth_scale;
       if (h_alpha != nullptr) {
-        ga[focus] += (double)h_alpha[row] * smooth_scale;
+        ga[focus] += h_alpha[row] * smooth_scale;
       }
       ga_mean += ga[focus] * p[focus];
     }
     for (int focus = 0; focus < n_focus; ++focus) {
-      const double gl = (ga[focus] - ga_mean) * p[focus] * inv_tau;
+      const float gl = (ga[focus] - ga_mean) * p[focus] * inv_tau_f;
       gl_shared[focus] = gl;
       if (grad_logit != nullptr) {
-        grad_logit[edge * (long)n_focus + focus] = gl;
+        grad_logit[edge * (long)n_focus + focus] = (double)gl;
       }
     }
   }
@@ -164,13 +168,13 @@ extern "C" __global__ void competition_bwd_f32(
     const int focus = index / cf;
     const int channel = index - focus * cf;
     const long u_index = ((long)focus * n_edge + edge) * row_w + channel;
-    double jac = (double)w_fc[channel * n_focus + focus];
+    float jac = w_fc[channel * n_focus + focus];
     if (norm_scale != nullptr) {
-      const double r = r_shared[focus];
-      jac = r * (double)norm_scale[(long)focus * cf + channel] * jac -
-            r * r * r * s_shared[focus] / (double)cf * (double)u0[u_index];
+      const float r = r_shared[focus];
+      jac = r * norm_scale[(long)focus * cf + channel] * jac -
+            r * r * r * s_shared[focus] / (float)cf * u0[u_index];
     }
-    const float gate = (float)(gl_shared[focus] * jac);
+    const float gate = gl_shared[focus] * jac;
     grad_u0[u_index] = grad_u0[u_index] + gate;
   }
 }

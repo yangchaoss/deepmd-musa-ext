@@ -20,8 +20,15 @@ _lib_fa: ctypes.CDLL | None = None
 _lib_gp: ctypes.CDLL | None = None
 _lib_zs: ctypes.CDLL | None = None
 _lib_norm: ctypes.CDLL | None = None
+_lib_bf16_cb: ctypes.CDLL | None = None
+_NATIVE_BF16 = False
 
 _WS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def use_native_bf16() -> bool:
+    """Return True if native bf16 mixing (torch.mm + bf16 .mu) is enabled and ready."""
+    return _NATIVE_BF16
 
 
 def sezm_available() -> bool:
@@ -162,6 +169,15 @@ def _configure_libs() -> None:
     ]
     _lib_mix.mixing_bwd2_f32.restype = ctypes.c_int
 
+    _lib_mix.mixing_fwd_bf16.argtypes = _lib_mix.mixing_fwd_f32.argtypes
+    _lib_mix.mixing_fwd_bf16.restype = ctypes.c_int
+    _lib_mix.mixing_bwd_h_bf16.argtypes = _lib_mix.mixing_bwd_h_f32.argtypes
+    _lib_mix.mixing_bwd_h_bf16.restype = ctypes.c_int
+    _lib_mix.mixing_bwd2_bf16.argtypes = _lib_mix.mixing_bwd2_f32.argtypes
+    _lib_mix.mixing_bwd2_bf16.restype = ctypes.c_int
+    _lib_mix.sezm_mixing_set_bmm_bf16_cb.argtypes = [ctypes.c_void_p]
+    _lib_mix.sezm_mixing_set_wgrad_bf16_cb.argtypes = [ctypes.c_void_p]
+
     assert _lib_comp is not None
     _lib_comp.competition_fwd_f32_launch.argtypes = [
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
@@ -189,8 +205,8 @@ def _configure_libs() -> None:
 
 def init_libs(lib_dir: str | None = None) -> bool:
     """Load and configure all SEZM ``.so`` libraries from ``DP_SEZM_LIB_DIR``."""
-    global _LIB_DIR, _SEZM_LIBS_AVAILABLE
-    global _lib_rm, _lib_mix, _lib_comp, _lib_ss, _lib_fa, _lib_gp, _lib_zs, _lib_norm
+    global _LIB_DIR, _SEZM_LIBS_AVAILABLE, _NATIVE_BF16
+    global _lib_rm, _lib_mix, _lib_comp, _lib_ss, _lib_fa, _lib_gp, _lib_zs, _lib_norm, _lib_bf16_cb
 
     _LIB_DIR = lib_dir or os.environ.get("DP_SEZM_LIB_DIR", _DEFAULT_LIB_DIR)
     try:
@@ -209,12 +225,33 @@ def init_libs(lib_dir: str | None = None) -> bool:
 
     _SEZM_LIBS_AVAILABLE = True
     _configure_libs()
-    try:
-        from .triton_mixing import register_triton_mixing
+    mode = os.environ.get("DP_MIXING_MODE", "native_bf16")
+    _NATIVE_BF16 = False
+    if mode == "native_bf16":
+        cb_path = f"{_LIB_DIR}/libsezm_bf16_cb.so"
+        if os.path.exists(cb_path):
+            _lib_bf16_cb = ctypes.CDLL(cb_path)
+            _lib_bf16_cb.get_bmm_native_bf16_cb.restype = ctypes.c_void_p
+            _lib_bf16_cb.get_wgrad_native_bf16_cb.restype = ctypes.c_void_p
+            bmm_fallback = _lib_bf16_cb.get_bmm_native_bf16_cb()
+            wg_fallback = _lib_bf16_cb.get_wgrad_native_bf16_cb()
+            _lib_mix.sezm_mixing_set_bmm_bf16_cb(bmm_fallback)
+            _lib_mix.sezm_mixing_set_wgrad_bf16_cb(wg_fallback)
+            try:
+                from .triton_mixing import register_triton_bf16_bmm, register_triton_bf16_wgrad
 
-        register_triton_mixing(_lib_mix, mode=os.environ.get("DP_MIXING_MODE", "tf32"))
-    except Exception:  # noqa: BLE001
-        pass
+                register_triton_bf16_bmm(_lib_mix, bmm_fallback)
+                register_triton_bf16_wgrad(_lib_mix, wg_fallback)
+            except Exception:  # noqa: BLE001
+                pass
+            _NATIVE_BF16 = True
+    else:
+        try:
+            from .triton_mixing import register_triton_mixing
+
+            register_triton_mixing(_lib_mix, mode=mode)
+        except Exception:  # noqa: BLE001
+            pass
     return True
 
 

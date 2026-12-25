@@ -79,6 +79,15 @@ extern "C" int rm_bwd_f32(
     uintptr_t gxe, uintptr_t gw, uintptr_t gkc, uintptr_t pcb,
     long ne, long sn, long sd, int cf, int cw, uintptr_t stream) {
     int T = pick_threads(lmax, cw);
+    if (T == 32 && rank == 1 && lmax >= 1 && lmax <= 3) {
+        char w8_name[64];
+        std::snprintf(w8_name, sizeof(w8_name), "rotate_mix_bwd_w8_f32_l%d_r1", lmax);
+        MUfunction f8 = get_fn(w8_name);
+        if (f8) {
+            void* args[] = {&gu, &x, &src, &wig, &kc, &cb, &gxe, &gw, &gkc, &pcb, &ne, &sn, &sd, &cf, &cw};
+            return (int)muLaunchKernel(f8, (unsigned)((ne + 7) / 8), 1, 1, 256, 1, 1, 0, reinterpret_cast<MUstream>(stream), args, nullptr);
+        }
+    }
     char name[64];
     std::snprintf(name, sizeof(name), "rotate_mix_bwd_f32_l%d_r%d_t%d", lmax, rank, T);
     MUfunction f = get_fn(name);
@@ -100,11 +109,13 @@ extern "C" int rm_bwd2_f32(
     MUfunction f_mix = get_fn(mix_name);
     MUfunction f_rot = get_fn(rot_name);
     if (!f_mix || !f_rot) return -1;
+    unsigned grid = (T == 32) ? (unsigned)((ne + 7) / 8) : (unsigned)ne;
+    unsigned block = (T == 32) ? 256u : (unsigned)T;
     void* mix_args[] = {&gu, &x, &hgx, &src, &wig, &hgw, &kc, &hgk, &cb, &gkc, &pcb, &ne, &sn, &sd, &hn, &hd, &cf, &cw};
-    int rc = (int)muLaunchKernel(f_mix, (unsigned)ne, 1, 1, (unsigned)T, 1, 1, 0, reinterpret_cast<MUstream>(stream), mix_args, nullptr);
+    int rc = (int)muLaunchKernel(f_mix, grid, 1, 1, block, 1, 1, 0, reinterpret_cast<MUstream>(stream), mix_args, nullptr);
     if (rc != 0) return rc;
     void* rot_args[] = {&gu, &x, &hgx, &src, &wig, &hgw, &kc, &hgk, &cb, &gxe, &gw, &ne, &sn, &sd, &hn, &hd, &cf, &cw};
-    return (int)muLaunchKernel(f_rot, (unsigned)ne, 1, 1, (unsigned)T, 1, 1, 0, reinterpret_cast<MUstream>(stream), rot_args, nullptr);
+    return (int)muLaunchKernel(f_rot, grid, 1, 1, block, 1, 1, 0, reinterpret_cast<MUstream>(stream), rot_args, nullptr);
 }
 
 extern "C" int rm_segment_sum_f32(

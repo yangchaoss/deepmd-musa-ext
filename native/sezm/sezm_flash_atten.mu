@@ -134,9 +134,9 @@ __device__ __forceinline__ void flash_bwd_impl(
     long xs0, long xs1, long xs2) {
     constexpr int DIM = (L + 1) * (L + 1);
     constexpr int NW = 3 * DIM - 2;
-    const long e = blockIdx.x;
+    const long e = ONE_WARP ? ((long)blockIdx.x * 8 + (threadIdx.x >> 5)) : (long)blockIdx.x;
     if (e >= E) return;
-    const int c = threadIdx.x;
+    const int c = ONE_WARP ? (threadIdx.x & 31) : threadIdx.x;
     const int c_wide = F * Cf;
     const bool active = (c < c_wide);
     const int f = active ? (c / Cf) : 0;
@@ -149,74 +149,68 @@ __device__ __forceinline__ void flash_bwd_impl(
     const float* xb = xl + e * xs0 + (long)f * xs1 + (active ? cf : 0);
     const float* rb = runs + e * NW;
     const float* gpb = gp + n * (long)DIM * c_wide + (active ? c : 0);
+    float* gxb = gxl + e * xs0 + (long)f * xs1 + (active ? cf : 0);
 
-    float x0[L + 1], xm[L], xp[L];
-    float gx0[L + 1], gxm[L], gxp[L];
-    #pragma unroll
-    for (int l = 0; l <= L; ++l) {
-        x0[l] = active ? xb[l * xs2] : 0.0f;
-        gx0[l] = 0.0f;
-    }
-    #pragma unroll
-    for (int l = 1; l <= L; ++l) {
-        xm[l - 1] = active ? xb[(L + l) * xs2] : 0.0f;
-        xp[l - 1] = active ? xb[(2 * L + l) * xs2] : 0.0f;
-        gxm[l - 1] = 0.0f;
-        gxp[l - 1] = 0.0f;
-    }
-
-    __shared__ float smem[16];
+    __shared__ float smem[ONE_WARP ? 1 : 16];
+    __shared__ float s_resc[DIM];
+    if (threadIdx.x < DIM) s_resc[threadIdx.x] = resc[threadIdx.x];
+    __syncthreads();
     int ping = 0;
     float* grb = gruns + e * NW;
     float ga_acc = 0.0f;
+    const int n_grp = F * H;
+    const int my_grp = active ? (f * H + h) : -1;
 
     #pragma unroll
     for (int l = 0; l <= L; ++l) {
+        const float x0_l = active ? xb[l * xs2] : 0.0f;
+        float gx0_l = 0.0f;
+        float xm_l = 0.0f, xp_l = 0.0f, gxm_l = 0.0f, gxp_l = 0.0f;
+        if (l >= 1) {
+            xm_l = active ? xb[(L + l) * xs2] : 0.0f;
+            xp_l = active ? xb[(2 * L + l) * xs2] : 0.0f;
+        }
         const int base = l * l;
         #pragma unroll
         for (int j = 0; j < 2 * l + 1; ++j) {
             const int d = base + j;
-            const float gpr = active ? (gpb[(long)d * c_wide] * resc[d]) : 0.0f;
+            const float gpr = active ? (gpb[(long)d * c_wide] * s_resc[d]) : 0.0f;
             const float grb_v = gpr * a;
-            const float r0 = rb[base + j];
-            gx0[l] += r0 * grb_v;
-            const float s0 = reduce_to_c0<ONE_WARP>(grb_v * x0[l], smem, ping);
-            if (c == 0) grb[base + j] = s0;
-            float rb_val = r0 * x0[l];
+            const float r0 = rb[d];
+            gx0_l += r0 * grb_v;
+            const float s0 = reduce_to_c0<ONE_WARP>(grb_v * x0_l, smem, ping);
+            if (c == 0) grb[d] = s0;
+            float rb_val = r0 * x0_l;
             if (l >= 1) {
-                const float rm = rb[DIM + base - 1 + j];
-                const float rp = rb[2 * DIM + base - 2 + j];
-                gxm[l - 1] += rm * grb_v;
-                gxp[l - 1] += rp * grb_v;
-                const float sm_v = reduce_to_c0<ONE_WARP>(grb_v * xm[l - 1], smem, ping);
-                if (c == 0) grb[DIM + base - 1 + j] = sm_v;
-                const float sp_v = reduce_to_c0<ONE_WARP>(grb_v * xp[l - 1], smem, ping);
-                if (c == 0) grb[2 * DIM + base - 2 + j] = sp_v;
-                rb_val += rm * xm[l - 1] + rp * xp[l - 1];
+                const int dm = DIM + base - 1 + j;
+                const int dp = 2 * DIM + base - 2 + j;
+                const float rm = rb[dm];
+                const float rp = rb[dp];
+                gxm_l += rm * grb_v;
+                gxp_l += rp * grb_v;
+                const float sm_v = reduce_to_c0<ONE_WARP>(grb_v * xm_l, smem, ping);
+                if (c == 0) grb[dm] = sm_v;
+                const float sp_v = reduce_to_c0<ONE_WARP>(grb_v * xp_l, smem, ping);
+                if (c == 0) grb[dp] = sp_v;
+                rb_val += rm * xm_l + rp * xp_l;
             }
             ga_acc += gpr * rb_val;
         }
-    }
-
-    if (active) {
-        float* gxb = gxl + e * xs0 + (long)f * xs1 + cf;
-        #pragma unroll
-        for (int l = 0; l <= L; ++l) gxb[l * xs2] = gx0[l];
-        #pragma unroll
-        for (int l = 1; l <= L; ++l) {
-            gxb[(L + l) * xs2] = gxm[l - 1];
-            gxb[(2 * L + l) * xs2] = gxp[l - 1];
+        if (active) {
+            gxb[l * xs2] = gx0_l;
+            if (l >= 1) {
+                gxb[(L + l) * xs2] = gxm_l;
+                gxb[(2 * L + l) * xs2] = gxp_l;
+            }
         }
     }
-    const int n_grp = F * H;
-    const int my_grp = active ? (f * H + h) : -1;
     for (int g = 0; g < n_grp; ++g) {
         const float gs = reduce_to_c0<ONE_WARP>((my_grp == g) ? ga_acc : 0.0f, smem, ping);
         if (c == 0) galpha[e * n_grp + g] = gs;
     }
 }
 
-template <int L>
+template <int L, bool ONE_WARP>
 __device__ __forceinline__ void flash_2nd_gather_impl(
     const float* __restrict__ xl,
     const float* __restrict__ h_x,
@@ -232,67 +226,69 @@ __device__ __forceinline__ void flash_2nd_gather_impl(
     long xs0, long xs1, long xs2) {
     constexpr int DIM = (L + 1) * (L + 1);
     constexpr int NW = 3 * DIM - 2;
-    const long n = blockIdx.x;
+    const long n = ONE_WARP ? ((long)blockIdx.x * 8 + (threadIdx.x >> 5)) : (long)blockIdx.x;
     if (n >= N) return;
-    const int c = threadIdx.x;
+    const int c = ONE_WARP ? (threadIdx.x & 31) : threadIdx.x;
     const int c_wide = F * Cf;
-    if (c >= c_wide) return;
-    const int f = c / Cf;
-    const int cf = c - f * Cf;
+    const bool active = (c < c_wide);
+    const int f = active ? (c / Cf) : 0;
+    const int cf = active ? (c - f * Cf) : 0;
     const int hd = Cf / H;
-    const int h = cf / hd;
+    const int h = active ? (cf / hd) : 0;
 
     float acc[DIM];
     #pragma unroll
     for (int d = 0; d < DIM; ++d) acc[d] = 0.0f;
 
-    const long start = row_ptr[n];
-    const long end = row_ptr[n + 1];
-    for (long i = start; i < end; ++i) {
-        const long e = order[i];
-        const float a = alpha[(e * F + f) * H + h];
-        const float ha = h_alpha[(e * F + f) * H + h];
-        const float* xb = xl + e * xs0 + (long)f * xs1 + cf;
-        const float* hxb = h_x + e * xs0 + (long)f * xs1 + cf;
-        const float* rb = runs + e * NW;
-        const float* hrb = h_runs + e * NW;
+    if (active) {
+        const long start = row_ptr[n];
+        const long end = row_ptr[n + 1];
+        for (long i = start; i < end; ++i) {
+            const long e = order[i];
+            const float a = alpha[(e * F + f) * H + h];
+            const float ha = h_alpha[(e * F + f) * H + h];
+            const float* xb = xl + e * xs0 + (long)f * xs1 + cf;
+            const float* hxb = h_x + e * xs0 + (long)f * xs1 + cf;
+            const float* rb = runs + e * NW;
+            const float* hrb = h_runs + e * NW;
 
-        float x0[L + 1], hx0[L + 1], xm[L], hxm[L], xp[L], hxp[L];
-        #pragma unroll
-        for (int l = 0; l <= L; ++l) {
-            x0[l] = xb[l * xs2];
-            hx0[l] = hxb[l * xs2];
-        }
-        #pragma unroll
-        for (int l = 1; l <= L; ++l) {
-            xm[l - 1] = xb[(L + l) * xs2];
-            hxm[l - 1] = hxb[(L + l) * xs2];
-            xp[l - 1] = xb[(2 * L + l) * xs2];
-            hxp[l - 1] = hxb[(2 * L + l) * xs2];
-        }
-        #pragma unroll
-        for (int l = 0; l <= L; ++l) {
-            const int base = l * l;
-            const float c0 = a * hx0[l] + ha * x0[l];
-            const float ax0 = a * x0[l];
+            float x0[L + 1], hx0[L + 1], xm[L], hxm[L], xp[L], hxp[L];
             #pragma unroll
-            for (int j = 0; j < 2 * l + 1; ++j) {
-                float v = rb[base + j] * c0 + hrb[base + j] * ax0;
-                if (l >= 1) {
-                    const float cm = a * hxm[l - 1] + ha * xm[l - 1];
-                    const float axm = a * xm[l - 1];
-                    const float cp = a * hxp[l - 1] + ha * xp[l - 1];
-                    const float axp = a * xp[l - 1];
-                    v += rb[DIM + base - 1 + j] * cm + hrb[DIM + base - 1 + j] * axm;
-                    v += rb[2 * DIM + base - 2 + j] * cp + hrb[2 * DIM + base - 2 + j] * axp;
+            for (int l = 0; l <= L; ++l) {
+                x0[l] = xb[l * xs2];
+                hx0[l] = hxb[l * xs2];
+            }
+            #pragma unroll
+            for (int l = 1; l <= L; ++l) {
+                xm[l - 1] = xb[(L + l) * xs2];
+                hxm[l - 1] = hxb[(L + l) * xs2];
+                xp[l - 1] = xb[(2 * L + l) * xs2];
+                hxp[l - 1] = hxb[(2 * L + l) * xs2];
+            }
+            #pragma unroll
+            for (int l = 0; l <= L; ++l) {
+                const int base = l * l;
+                const float c0 = a * hx0[l] + ha * x0[l];
+                const float ax0 = a * x0[l];
+                #pragma unroll
+                for (int j = 0; j < 2 * l + 1; ++j) {
+                    float v = rb[base + j] * c0 + hrb[base + j] * ax0;
+                    if (l >= 1) {
+                        const float cm = a * hxm[l - 1] + ha * xm[l - 1];
+                        const float axm = a * xm[l - 1];
+                        const float cp = a * hxp[l - 1] + ha * xp[l - 1];
+                        const float axp = a * xp[l - 1];
+                        v += rb[DIM + base - 1 + j] * cm + hrb[DIM + base - 1 + j] * axm;
+                        v += rb[2 * DIM + base - 2 + j] * cp + hrb[2 * DIM + base - 2 + j] * axp;
+                    }
+                    acc[base + j] += v;
                 }
-                acc[base + j] += v;
             }
         }
+        float* ob = out + n * (long)DIM * c_wide + c;
+        #pragma unroll
+        for (int d = 0; d < DIM; ++d) ob[(long)d * c_wide] = acc[d] * resc[d];
     }
-    float* ob = out + n * (long)DIM * c_wide + c;
-    #pragma unroll
-    for (int d = 0; d < DIM; ++d) ob[(long)d * c_wide] = acc[d] * resc[d];
 }
 
 template <int L, bool ONE_WARP>
@@ -313,9 +309,9 @@ __device__ __forceinline__ void flash_2nd_edge_impl(
     long xs0, long xs1, long xs2) {
     constexpr int DIM = (L + 1) * (L + 1);
     constexpr int NW = 3 * DIM - 2;
-    const long e = blockIdx.x;
+    const long e = ONE_WARP ? ((long)blockIdx.x * 8 + (threadIdx.x >> 5)) : (long)blockIdx.x;
     if (e >= E) return;
-    const int c = threadIdx.x;
+    const int c = ONE_WARP ? (threadIdx.x & 31) : threadIdx.x;
     const int c_wide = F * Cf;
     const bool active = (c < c_wide);
     const int f = active ? (c / Cf) : 0;
@@ -334,10 +330,14 @@ __device__ __forceinline__ void flash_2nd_edge_impl(
     float* dxb = d_x + e * xs0 + (long)f * xs1 + (active ? cf : 0);
 
     __shared__ float smem[ONE_WARP ? 1 : 16];
+    __shared__ float s_resc[DIM];
+    if (threadIdx.x < DIM) s_resc[threadIdx.x] = resc[threadIdx.x];
+    __syncthreads();
     int ping = 0;
     float* drb = d_runs + e * NW;
     float da_acc = 0.0f;
 
+    #pragma unroll 1
     for (int l = 0; l <= L; ++l) {
         const float x0_l = active ? xb[l * xs2] : 0.0f;
         const float hx0_l = active ? hxb[l * xs2] : 0.0f;
@@ -351,9 +351,10 @@ __device__ __forceinline__ void flash_2nd_edge_impl(
             hxp_l = active ? hxb[(2 * L + l) * xs2] : 0.0f;
         }
         const int base = l * l;
+        #pragma unroll
         for (int j = 0; j < 2 * l + 1; ++j) {
             const int d = base + j;
-            const float gpr = active ? (gpb[(long)d * c_wide] * resc[d]) : 0.0f;
+            const float gpr = active ? (gpb[(long)d * c_wide] * s_resc[d]) : 0.0f;
             const float r0 = rb[d];
             const float hr0 = hrb[d];
             dx0_l += gpr * (r0 * ha + hr0 * a);
@@ -394,6 +395,7 @@ __device__ __forceinline__ void flash_2nd_edge_impl(
     }
 }
 
+
 #define DEF_FLASH_L(L) \
 extern "C" __global__ void flash_fwd_f32_l##L(const float* xl, const float* runs, const float* resc, const float* alpha, const long* order, const long* row_ptr, float* out, long N, int F, int Cf, int H, long xs0, long xs1, long xs2) { \
     flash_fwd_impl<L>(xl, runs, resc, alpha, order, row_ptr, out, N, F, Cf, H, xs0, xs1, xs2); \
@@ -402,7 +404,7 @@ extern "C" __global__ void flash_bwd_f32_l##L(const float* gp, const float* xl, 
     if (F * Cf <= 32) flash_bwd_impl<L, true>(gp, xl, runs, resc, alpha, dst, gxl, gruns, galpha, E, F, Cf, H, xs0, xs1, xs2); else flash_bwd_impl<L, false>(gp, xl, runs, resc, alpha, dst, gxl, gruns, galpha, E, F, Cf, H, xs0, xs1, xs2); \
 } \
 extern "C" __global__ void flash_2nd_gather_f32_l##L(const float* xl, const float* hx, const float* runs, const float* hruns, const float* resc, const float* alpha, const float* halpha, const long* order, const long* row_ptr, float* out, long N, int F, int Cf, int H, long xs0, long xs1, long xs2) { \
-    flash_2nd_gather_impl<L>(xl, hx, runs, hruns, resc, alpha, halpha, order, row_ptr, out, N, F, Cf, H, xs0, xs1, xs2); \
+    if (F * Cf <= 32) flash_2nd_gather_impl<L, true>(xl, hx, runs, hruns, resc, alpha, halpha, order, row_ptr, out, N, F, Cf, H, xs0, xs1, xs2); else flash_2nd_gather_impl<L, false>(xl, hx, runs, hruns, resc, alpha, halpha, order, row_ptr, out, N, F, Cf, H, xs0, xs1, xs2); \
 } \
 extern "C" __global__ void flash_2nd_edge_f32_l##L(const float* gp, const float* xl, const float* hx, const float* runs, const float* hruns, const float* resc, const float* alpha, const float* halpha, const long* dst, float* dx, float* druns, float* dalpha, long E, int F, int Cf, int H, long xs0, long xs1, long xs2) { \
     if (F * Cf <= 32) flash_2nd_edge_impl<L, true>(gp, xl, hx, runs, hruns, resc, alpha, halpha, dst, dx, druns, dalpha, E, F, Cf, H, xs0, xs1, xs2); else flash_2nd_edge_impl<L, false>(gp, xl, hx, runs, hruns, resc, alpha, halpha, dst, dx, druns, dalpha, E, F, Cf, H, xs0, xs1, xs2); \

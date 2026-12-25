@@ -165,7 +165,7 @@ def should_splitk_mm(a: torch.Tensor, b: torch.Tensor) -> bool:
         and b.ndim == 2
         and a.shape[1] >= 4096
         and a.shape[0] <= 256
-        and b.shape[1] <= 256
+        and b.shape[1] == 1
     )
 
 
@@ -183,7 +183,7 @@ def triton_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         and a.ndim == 3
         and b.ndim == 3
     ):
-        if a.shape[0] == 1 and a.shape[2] >= 4096 and a.shape[1] <= 256 and b.shape[2] <= 256:
+        if a.shape[0] == 1 and a.shape[2] >= 1024 and a.shape[1] <= 256 and b.shape[2] <= 256:
             return triton_splitk_mm(a[0], b[0]).unsqueeze(0)
         if b.shape[2] == 1:
             return _TritonBmmN1.apply(a, b)
