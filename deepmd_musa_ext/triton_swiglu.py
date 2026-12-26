@@ -165,27 +165,25 @@ def triton_swiglu(x: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _pair_mul_fwd_kernel(x_ptr, out_ptr, M, C, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    if row >= M:
-        return
-    offs = tl.arange(0, BLOCK)
-    mask = offs < C
-    base = row * (2 * C) + offs
+def _pair_mul_fwd_kernel(x_ptr, out_ptr, M, C, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr):
+    pid = tl.program_id(0)
+    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_c = tl.arange(0, BLOCK_C)
+    mask = (offs_m[:, None] < M) & (offs_c[None, :] < C)
+    base = offs_m[:, None] * (2 * C) + offs_c[None, :]
     a = tl.load(x_ptr + base, mask=mask, other=0.0)
     b = tl.load(x_ptr + base + C, mask=mask, other=0.0)
-    tl.store(out_ptr + row * C + offs, a * b, mask=mask)
+    tl.store(out_ptr + offs_m[:, None] * C + offs_c[None, :], a * b, mask=mask)
 
 
 @triton.jit
-def _pair_mul_bwd1_kernel(go_ptr, x_ptr, dx_ptr, M, C, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    if row >= M:
-        return
-    offs = tl.arange(0, BLOCK)
-    mask = offs < C
-    go = tl.load(go_ptr + row * C + offs, mask=mask, other=0.0)
-    base = row * (2 * C) + offs
+def _pair_mul_bwd1_kernel(go_ptr, x_ptr, dx_ptr, M, C, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr):
+    pid = tl.program_id(0)
+    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_c = tl.arange(0, BLOCK_C)
+    mask = (offs_m[:, None] < M) & (offs_c[None, :] < C)
+    go = tl.load(go_ptr + offs_m[:, None] * C + offs_c[None, :], mask=mask, other=0.0)
+    base = offs_m[:, None] * (2 * C) + offs_c[None, :]
     a = tl.load(x_ptr + base, mask=mask, other=0.0)
     b = tl.load(x_ptr + base + C, mask=mask, other=0.0)
     tl.store(dx_ptr + base, go * b, mask=mask)
@@ -194,20 +192,20 @@ def _pair_mul_bwd1_kernel(go_ptr, x_ptr, dx_ptr, M, C, BLOCK: tl.constexpr):
 
 @triton.jit
 def _pair_mul_bwd2_kernel(
-    hx_ptr, go_ptr, x_ptr, dgo_ptr, dx_ptr, M, C, BLOCK: tl.constexpr
+    hx_ptr, go_ptr, x_ptr, dgo_ptr, dx_ptr, M, C, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr
 ):
-    row = tl.program_id(0)
-    if row >= M:
-        return
-    offs = tl.arange(0, BLOCK)
-    mask = offs < C
-    go = tl.load(go_ptr + row * C + offs, mask=mask, other=0.0)
-    base = row * (2 * C) + offs
+    pid = tl.program_id(0)
+    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_c = tl.arange(0, BLOCK_C)
+    mask = (offs_m[:, None] < M) & (offs_c[None, :] < C)
+    go_base = offs_m[:, None] * C + offs_c[None, :]
+    go = tl.load(go_ptr + go_base, mask=mask, other=0.0)
+    base = offs_m[:, None] * (2 * C) + offs_c[None, :]
     ha = tl.load(hx_ptr + base, mask=mask, other=0.0)
     hb = tl.load(hx_ptr + base + C, mask=mask, other=0.0)
     a = tl.load(x_ptr + base, mask=mask, other=0.0)
     b = tl.load(x_ptr + base + C, mask=mask, other=0.0)
-    tl.store(dgo_ptr + row * C + offs, ha * b + hb * a, mask=mask)
+    tl.store(dgo_ptr + go_base, ha * b + hb * a, mask=mask)
     tl.store(dx_ptr + base, go * hb, mask=mask)
     tl.store(dx_ptr + base + C, go * ha, mask=mask)
 
@@ -219,7 +217,9 @@ def _pair_mul_fwd_op(x: torch.Tensor) -> torch.Tensor:
     M = x_c.numel() // (2 * C)
     out = torch.empty((*x_c.shape[:-1], C), device=x_c.device, dtype=x_c.dtype)
     if M > 0 and C > 0:
-        _pair_mul_fwd_kernel[(M,)](x_c, out, M, C, BLOCK=triton.next_power_of_2(C))
+        _pair_mul_fwd_kernel[(triton.cdiv(M, 16),)](
+            x_c, out, M, C, BLOCK_M=16, BLOCK_C=triton.next_power_of_2(C)
+        )
     return out
 
 
@@ -237,7 +237,9 @@ def _pair_mul_bwd1_op(go: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     M = x_c.numel() // (2 * C)
     dx = torch.empty_like(x_c)
     if M > 0 and C > 0:
-        _pair_mul_bwd1_kernel[(M,)](go_c, x_c, dx, M, C, BLOCK=triton.next_power_of_2(C))
+        _pair_mul_bwd1_kernel[(triton.cdiv(M, 16),)](
+            go_c, x_c, dx, M, C, BLOCK_M=16, BLOCK_C=triton.next_power_of_2(C)
+        )
     return dx
 
 
@@ -258,8 +260,8 @@ def _pair_mul_bwd2_op(
     dgo = torch.empty_like(go_c)
     dx = torch.empty_like(x_c)
     if M > 0 and C > 0:
-        _pair_mul_bwd2_kernel[(M,)](
-            hx_c, go_c, x_c, dgo, dx, M, C, BLOCK=triton.next_power_of_2(C)
+        _pair_mul_bwd2_kernel[(triton.cdiv(M, 16),)](
+            hx_c, go_c, x_c, dgo, dx, M, C, BLOCK_M=16, BLOCK_C=triton.next_power_of_2(C)
         )
     return dgo, dx
 

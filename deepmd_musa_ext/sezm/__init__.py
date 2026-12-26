@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from . import _abi, attention, geometry, norm, policy, so2_value
+from . import _abi, attention, geometry, norm, policy, so2_value, triton_wigner
 from ._abi import preallocate_workspace, sezm_available
 
 _SCHEMA_LIBS: list[Any] = []
@@ -74,4 +74,16 @@ def register_deepmd_ops(library: Any = None) -> dict[str, Any]:
 
     for op_name, impl_fn in impls.items():
         target.impl(op_name, impl_fn, "PrivateUse1")
+    cuda_ops = getattr(torch.ops, "deepmd_cuda", None)
+    if cuda_ops is None or not hasattr(cuda_ops, "so2_value_train_bwd_opts") or not hasattr(cuda_ops, "so2_value_train_fwd_opts"):
+        lib_cd_def = torch.library.Library("deepmd_cuda", "FRAGMENT" if cuda_ops is not None else "DEF")
+        lib_cd_impl = torch.library.Library("deepmd_cuda", "IMPL", "PrivateUse1")
+        if cuda_ops is None or not hasattr(cuda_ops, "so2_value_train_fwd_opts"):
+            lib_cd_def.define(so2_value.SCHEMAS["sezm_so2_value_fwd_opts"].replace("sezm_so2_value_fwd_opts", "so2_value_train_fwd_opts", 1))
+            lib_cd_impl.impl("so2_value_train_fwd_opts", so2_value.sezm_so2_value_fwd_opts, "PrivateUse1")
+        if cuda_ops is None or not hasattr(cuda_ops, "so2_value_train_bwd_opts"):
+            lib_cd_def.define(so2_value.SCHEMAS["sezm_so2_value_bwd_opts"].replace("sezm_so2_value_bwd_opts", "so2_value_train_bwd_opts", 1))
+            lib_cd_impl.impl("so2_value_train_bwd_opts", so2_value.sezm_so2_value_bwd_opts, "PrivateUse1")
+        _SCHEMA_LIBS.extend((lib_cd_def, lib_cd_impl))
+    triton_wigner.register_wigner_ops()
     return impls

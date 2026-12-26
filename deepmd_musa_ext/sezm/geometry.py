@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
 from . import _abi
 
@@ -81,8 +83,43 @@ def dpa4_zonal_scatter(zonal, radial, dst, dst_order, dst_rowptr, node_scale, no
     return out
 
 
+@triton.jit
+def _zs_bwd_kernel(
+    go_ptr, z_ptr, r_ptr, dst_ptr, ns_ptr, gz_ptr, gr_ptr,
+    E, C, LMAX: tl.constexpr, N_SLOT: tl.constexpr,
+    BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    R: tl.constexpr = (LMAX + 1) * (LMAX + 1) - 1
+    pid = tl.program_id(0)
+    offs_e = pid * BLOCK_E + tl.arange(0, BLOCK_E)
+    me = offs_e < E
+    nodes = tl.load(dst_ptr + offs_e, mask=me, other=0)
+    scales = tl.load(ns_ptr + nodes, mask=me, other=0.0)
+    offs_c = tl.arange(0, BLOCK_C)
+    mc = offs_c < C
+    m = me[:, None] & mc[None, :]
+    go_base = nodes[:, None] * ((R + 1) * C) + offs_c[None, :]
+    r_base = offs_e[:, None] * (N_SLOT * C) + offs_c[None, :]
+    z_base = offs_e * R
+
+    for l in tl.static_range(LMAX):
+        rad = tl.load(r_ptr + r_base + l * C, mask=m, other=0.0)
+        rad_s = rad * scales[:, None]
+        acc_r = tl.zeros((BLOCK_E, BLOCK_C), dtype=tl.float32)
+        for r in tl.static_range((l + 1) * (l + 1) - 1, (l + 2) * (l + 2) - 1):
+            g = tl.load(go_ptr + go_base + (r + 1) * C, mask=m, other=0.0)
+            zv = tl.load(z_ptr + z_base + r, mask=me, other=0.0) * scales
+            acc_r += g * zv[:, None]
+            gzv = tl.sum(g * rad_s, axis=1)
+            tl.store(gz_ptr + z_base + r, gzv, mask=me)
+        tl.store(gr_ptr + r_base + l * C, acc_r, mask=m)
+    if N_SLOT > LMAX:
+        z0 = tl.zeros((BLOCK_E, BLOCK_C), dtype=tl.float32)
+        for s in tl.static_range(LMAX, N_SLOT):
+            tl.store(gr_ptr + r_base + s * C, z0, mask=m)
+
+
 def dpa4_zonal_scatter_backward(grad_out, zonal, radial, dst, node_scale):
-    h = _abi.libs()
     go_c = grad_out.contiguous()
     z_c = zonal.contiguous()
     r_c = radial.contiguous()
@@ -92,6 +129,16 @@ def dpa4_zonal_scatter_backward(grad_out, zonal, radial, dst, node_scale):
     lmax = int(round((r_dim + 1) ** 0.5)) - 1
     n_slot = r_c.shape[1]
     c = r_c.shape[2]
+    if e > 0 and lmax in (1, 2, 3) and 0 < c <= 128 and n_slot >= lmax:
+        gz = torch.empty(z_c.shape, device=z_c.device, dtype=z_c.dtype)
+        gr = torch.empty(r_c.shape, device=r_c.device, dtype=r_c.dtype)
+        block_c = max(16, triton.next_power_of_2(c))
+        _zs_bwd_kernel[(triton.cdiv(e, 32),)](
+            go_c, z_c, r_c, d_c, ns_c, gz, gr,
+            e, c, LMAX=lmax, N_SLOT=n_slot, BLOCK_E=32, BLOCK_C=block_c, num_warps=8,
+        )
+        return gz, gr
+    h = _abi.libs()
     gz = torch.empty(z_c.shape, device=z_c.device, dtype=z_c.dtype)
     gr = torch.zeros(r_c.shape, device=r_c.device, dtype=r_c.dtype)
     rc = h["zs"].sezm_zonal_scatter_bwd(
@@ -217,7 +264,7 @@ class _ZonalScatterBwdFn(torch.autograd.Function):
         else:
             t12 = t2
 
-        g2_go = t12.clone() if t12 is not None else torch.zeros_like(go_c)
+        g2_go = (t12.clone() if h_gs is not None else t12) if t12 is not None else torch.zeros_like(go_c)
         if h_gs is not None:
             g2_go.add_((out / ns_1d[:, None, None]) * h_gs.reshape(-1)[:, None, None])
 
@@ -226,20 +273,25 @@ class _ZonalScatterBwdFn(torch.autograd.Function):
             if t12 is not None
             else torch.zeros_like(node_scale)
         )
-        g2_z = (
-            torch.ops.deepmd.dpa4_zonal_scatter_backward(
-                go_c, zonal, h_gr, dst, ns_1d
-            )[0]
-            if h_gr is not None
-            else torch.zeros_like(zonal)
-        )
-        g2_r = (
-            torch.ops.deepmd.dpa4_zonal_scatter_backward(
-                go_c, h_gz, radial, dst, ns_1d
-            )[1]
-            if h_gz is not None
-            else torch.zeros_like(radial)
-        )
+        if h_gz is not None and h_gr is not None:
+            g2_z, g2_r = torch.ops.deepmd.dpa4_zonal_scatter_backward(
+                go_c, h_gz, h_gr, dst, ns_1d
+            )
+        else:
+            g2_z = (
+                torch.ops.deepmd.dpa4_zonal_scatter_backward(
+                    go_c, zonal, h_gr, dst, ns_1d
+                )[0]
+                if h_gr is not None
+                else torch.zeros_like(zonal)
+            )
+            g2_r = (
+                torch.ops.deepmd.dpa4_zonal_scatter_backward(
+                    go_c, h_gz, radial, dst, ns_1d
+                )[1]
+                if h_gz is not None
+                else torch.zeros_like(radial)
+            )
         if h_gs is not None:
             gz_s, gr_s = torch.ops.deepmd.dpa4_zonal_scatter_backward(
                 go_c, zonal, radial, dst, h_gs.reshape(-1)

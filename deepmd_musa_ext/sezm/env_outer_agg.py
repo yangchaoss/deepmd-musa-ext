@@ -32,6 +32,7 @@ def _env_outer_agg_csr_fwd_kernel(
     n_nodes,
     embed_dim,
     COORD_DIM: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
     n = tl.program_id(0)
@@ -39,28 +40,22 @@ def _env_outer_agg_csr_fwd_kernel(
         return
     start = tl.load(rp_ptr + n)
     end = tl.load(rp_ptr + n + 1)
+    ck = tl.arange(0, BLOCK_K)
     cg = tl.arange(0, BLOCK_G)
     mg = cg < embed_dim
-    acc0 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    acc1 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    acc2 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    acc3 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    for k in range(start, end):
-        e = tl.load(order_ptr + k)
-        gv = tl.load(g_ptr + e * embed_dim + cg, mask=mg, other=0.0)
-        r0 = tl.load(r_ptr + e * COORD_DIM + 0)
-        r1 = tl.load(r_ptr + e * COORD_DIM + 1)
-        r2 = tl.load(r_ptr + e * COORD_DIM + 2)
-        r3 = tl.load(r_ptr + e * COORD_DIM + 3)
-        acc0 += r0 * gv
-        acc1 += r1 * gv
-        acc2 += r2 * gv
-        acc3 += r3 * gv
-    base = n * COORD_DIM * embed_dim
-    tl.store(out_ptr + base + 0 * embed_dim + cg, acc0, mask=mg)
-    tl.store(out_ptr + base + 1 * embed_dim + cg, acc1, mask=mg)
-    tl.store(out_ptr + base + 2 * embed_dim + cg, acc2, mask=mg)
-    tl.store(out_ptr + base + 3 * embed_dim + cg, acc3, mask=mg)
+    cc = tl.arange(0, COORD_DIM)
+    acc = tl.zeros((COORD_DIM, BLOCK_G), dtype=tl.float32)
+    for base in range(start, end, BLOCK_K):
+        k_offs = base + ck
+        mk = k_offs < end
+        e = tl.load(order_ptr + k_offs, mask=mk, other=0)
+        gv = tl.load(g_ptr + e[:, None] * embed_dim + cg[None, :], mask=mk[:, None] & mg[None, :], other=0.0).to(tl.float32)
+        rv = tl.load(r_ptr + e[:, None] * COORD_DIM + cc[None, :], mask=mk[:, None], other=0.0).to(tl.float32)
+        if BLOCK_K >= 16 and BLOCK_G >= 16:
+            acc += tl.dot(tl.trans(rv), gv)
+        else:
+            acc += tl.sum(rv[:, :, None] * gv[:, None, :], axis=0)
+    tl.store(out_ptr + n * COORD_DIM * embed_dim + cc[:, None] * embed_dim + cg[None, :], acc, mask=mg[None, :])
 
 
 @triton.jit
@@ -75,6 +70,7 @@ def _env_outer_agg_csr_bwd2_kernel(
     n_nodes,
     embed_dim,
     COORD_DIM: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
     n = tl.program_id(0)
@@ -82,33 +78,21 @@ def _env_outer_agg_csr_bwd2_kernel(
         return
     start = tl.load(rp_ptr + n)
     end = tl.load(rp_ptr + n + 1)
+    ck = tl.arange(0, BLOCK_K)
     cg = tl.arange(0, BLOCK_G)
     mg = cg < embed_dim
-    acc0 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    acc1 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    acc2 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    acc3 = tl.zeros((BLOCK_G,), dtype=tl.float32)
-    for k in range(start, end):
-        e = tl.load(order_ptr + k)
-        gv = tl.load(g_ptr + e * embed_dim + cg, mask=mg, other=0.0)
-        hgv = tl.load(hg_ptr + e * embed_dim + cg, mask=mg, other=0.0)
-        hr0 = tl.load(hr_ptr + e * COORD_DIM + 0)
-        r0 = tl.load(r_ptr + e * COORD_DIM + 0)
-        hr1 = tl.load(hr_ptr + e * COORD_DIM + 1)
-        r1 = tl.load(r_ptr + e * COORD_DIM + 1)
-        hr2 = tl.load(hr_ptr + e * COORD_DIM + 2)
-        r2 = tl.load(r_ptr + e * COORD_DIM + 2)
-        hr3 = tl.load(hr_ptr + e * COORD_DIM + 3)
-        r3 = tl.load(r_ptr + e * COORD_DIM + 3)
-        acc0 += hr0 * gv + r0 * hgv
-        acc1 += hr1 * gv + r1 * hgv
-        acc2 += hr2 * gv + r2 * hgv
-        acc3 += hr3 * gv + r3 * hgv
-    base = n * COORD_DIM * embed_dim
-    tl.store(out_ptr + base + 0 * embed_dim + cg, acc0, mask=mg)
-    tl.store(out_ptr + base + 1 * embed_dim + cg, acc1, mask=mg)
-    tl.store(out_ptr + base + 2 * embed_dim + cg, acc2, mask=mg)
-    tl.store(out_ptr + base + 3 * embed_dim + cg, acc3, mask=mg)
+    cc = tl.arange(0, COORD_DIM)
+    acc = tl.zeros((COORD_DIM, BLOCK_G), dtype=tl.float32)
+    for base in range(start, end, BLOCK_K):
+        k_offs = base + ck
+        mk = k_offs < end
+        e = tl.load(order_ptr + k_offs, mask=mk, other=0)
+        gv = tl.load(g_ptr + e[:, None] * embed_dim + cg[None, :], mask=mk[:, None] & mg[None, :], other=0.0).to(tl.float32)
+        hgv = tl.load(hg_ptr + e[:, None] * embed_dim + cg[None, :], mask=mk[:, None] & mg[None, :], other=0.0).to(tl.float32)
+        rv = tl.load(r_ptr + e[:, None] * COORD_DIM + cc[None, :], mask=mk[:, None], other=0.0).to(tl.float32)
+        hrv = tl.load(hr_ptr + e[:, None] * COORD_DIM + cc[None, :], mask=mk[:, None], other=0.0).to(tl.float32)
+        acc += tl.sum(hrv[:, :, None] * gv[:, None, :] + rv[:, :, None] * hgv[:, None, :], axis=0)
+    tl.store(out_ptr + n * COORD_DIM * embed_dim + cc[:, None] * embed_dim + cg[None, :], acc, mask=mg[None, :])
 
 
 @triton.jit
@@ -165,7 +149,7 @@ def sezm_env_outer_agg(
     BLOCK_G = triton.next_power_of_2(embed_dim)
     _env_outer_agg_csr_fwd_kernel[(n_nodes,)](
         r_c, g_c, dst_order, dst_rowptr, out, n_nodes, embed_dim,
-        COORD_DIM=4, BLOCK_G=BLOCK_G, num_warps=2,
+        COORD_DIM=4, BLOCK_K=16, BLOCK_G=BLOCK_G, num_warps=4,
     )
     return out
 
@@ -185,7 +169,7 @@ def sezm_env_outer_agg_bwd(
     n_edge, embed_dim = g_c.shape
     gr = torch.empty_like(r_c)
     gg = torch.empty_like(g_c)
-    BLOCK_E = 8
+    BLOCK_E = 16
     BLOCK_G = triton.next_power_of_2(embed_dim)
     _env_outer_bwd1_kernel[(triton.cdiv(n_edge, BLOCK_E),)](
         gea_c, r_c, g_c, dst, gr, gg, n_edge, embed_dim,
@@ -215,11 +199,11 @@ def sezm_env_outer_agg_bwd2(
     gg_ea = torch.empty((n_nodes, 4, embed_dim), device=g_c.device, dtype=g_c.dtype)
     _env_outer_agg_csr_bwd2_kernel[(n_nodes,)](
         hr_c, g_c, r_c, hg_c, dst_order, dst_rowptr, gg_ea, n_nodes, embed_dim,
-        COORD_DIM=4, BLOCK_G=BLOCK_G, num_warps=2,
+        COORD_DIM=4, BLOCK_K=16, BLOCK_G=BLOCK_G, num_warps=2,
     )
     g2_r = torch.empty_like(r_c)
     g2_g = torch.empty_like(g_c)
-    BLOCK_E = 8
+    BLOCK_E = 16
     _env_outer_bwd1_kernel[(triton.cdiv(n_edge, BLOCK_E),)](
         gea_c, hr_c, hg_c, dst, g2_r, g2_g, n_edge, embed_dim,
         COORD_DIM=4, BLOCK_E=BLOCK_E, BLOCK_G=BLOCK_G, num_warps=4,

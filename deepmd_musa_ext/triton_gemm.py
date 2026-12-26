@@ -43,6 +43,7 @@ def _splitk_mm_s1_kernel(
     sb_k, sb_n,
     sp_sk, sp_m, sp_n,
     SPLIT_K: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -67,7 +68,7 @@ def _splitk_mm_s1_kernel(
         b_mask = (rk[:, None] < k_end) & (rn[None, :] < N)
         a = tl.load(a_ptr + rm[:, None] * sa_m + rk[None, :] * sa_k, mask=a_mask, other=0.0)
         b = tl.load(b_ptr + rk[:, None] * sb_k + rn[None, :] * sb_n, mask=b_mask, other=0.0)
-        acc = tl.dot(a, b, acc, allow_tf32=True)
+        acc = tl.dot(a, b, acc, allow_tf32=ALLOW_TF32)
 
     out_mask = (rm[:, None] < M) & (rn[None, :] < N)
     tl.store(part_ptr + sk * sp_sk + rm[:, None] * sp_m + rn[None, :] * sp_n, acc, mask=out_mask)
@@ -94,10 +95,16 @@ def triton_splitk_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Split-K Triton matmul for skinny-K (M <= 256, N <= 256, K >= 4096) on MUSA."""
     M, K = a.shape
     _, N = b.shape
-    SPLIT_K = 84 if (M >= 32 and N >= 32) else 64
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=a.dtype, device=a.device)
+    SPLIT_K = 64
     BM = 16 if M <= 16 else 32
     BN = 16 if N <= 16 else 32
     BK = 32
+    allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+    musa_matmul = getattr(getattr(torch.backends, "musa", None), "matmul", None)
+    if musa_matmul is not None and hasattr(musa_matmul, "allow_tf32"):
+        allow_tf32 = allow_tf32 and bool(musa_matmul.allow_tf32)
     part = torch.empty((SPLIT_K, M, N), dtype=torch.float32, device=a.device)
     out = torch.empty((M, N), dtype=torch.float32, device=a.device)
     grid1 = (triton.cdiv(M, BM) * triton.cdiv(N, BN), SPLIT_K)
@@ -107,7 +114,7 @@ def triton_splitk_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         a.stride(0), a.stride(1),
         b.stride(0), b.stride(1),
         M * N, N, 1,
-        SPLIT_K=SPLIT_K, BM=BM, BN=BN, BK=BK,
+        SPLIT_K=SPLIT_K, ALLOW_TF32=allow_tf32, BM=BM, BN=BN, BK=BK,
         num_warps=4, num_stages=3,
     )
     MN = M * N
@@ -158,19 +165,24 @@ class _TritonBmmN1(torch.autograd.Function):
 
 
 def should_splitk_mm(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return (
+    if not (
         a.device.type == "musa"
         and a.dtype == torch.float32
         and b.dtype == torch.float32
         and a.ndim == 2
         and b.ndim == 2
-        and a.shape[1] >= 4096
-        and a.shape[0] <= 256
-        and b.shape[1] == 1
-    )
+    ):
+        return False
+    m, k = a.shape
+    n = b.shape[1]
+    if k >= 4096 and m <= 256 and n == 1:
+        return True
+    return False
 
 
 def triton_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if a.ndim == 2 and b.ndim == 2 and a.shape[1] == 1 and b.shape[0] == 1 and a.shape[0] > 0 and b.shape[1] > 0:
+        return a * b
     if should_splitk_mm(a, b):
         return _TritonMm.apply(a, b)
     return torch.ops.aten.mm.default(a, b)
@@ -185,7 +197,7 @@ def triton_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         and b.ndim == 3
     ):
         if a.shape[0] == 1 and a.shape[2] >= 1024 and a.shape[1] <= 256 and b.shape[2] <= 256:
-            return triton_splitk_mm(a[0], b[0]).unsqueeze(0)
-        if b.shape[2] == 1:
+            return _TritonMm.apply(a[0], b[0]).unsqueeze(0)
+        if b.shape[2] == 1 and a.shape[2] >= 1024:
             return _TritonBmmN1.apply(a, b)
     return torch.ops.aten.bmm.default(a, b)

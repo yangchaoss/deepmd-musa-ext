@@ -264,14 +264,22 @@ def register_triton_bf16_wgrad(lib, fallback_ptr: int) -> None:
 
     def wg_bf16_cb(A, B, C, batch, m, n, K, lda, ldb, ldc, sa, sb, sc, acc, ws, ws_bytes, stream):
         if batch == 1 and K >= 1024 and ldc == n and ws:
-            if m == 192 and n == 192:
-                sk, BM, BN, BK, nw, ns = 56, 64, 64, 32, 4, 3
+            if m == 384 and n == 384:
+                sk, BM, BN, BK, nw, ns = (28, 64, 64, 64, 8, 2) if ws_bytes >= 28 * 384 * 384 * 4 else (14, 64, 64, 32, 4, 3)
+            elif m == 256 and n == 256:
+                sk, BM, BN, BK, nw, ns = (42, 64, 64, 64, 8, 2) if ws_bytes >= 42 * 256 * 256 * 4 else (28, 64, 64, 32, 4, 3)
+            elif m == 192 and n == 192:
+                sk, BM, BN, BK, nw, ns = (112, 64, 64, 64, 8, 2) if ws_bytes >= 112 * 192 * 192 * 4 else (56, 64, 64, 32, 4, 3)
             elif m == 128 and n == 128:
                 sk, BM, BN, BK, nw, ns = 84, 64, 64, 64, 8, 2
             elif m == 96 and n == 96:
                 sk, BM, BN, BK, nw, ns = 84, 32, 32, 64, 4, 2
+            elif m == 64 and n == 128:
+                sk, BM, BN, BK, nw, ns = (168, 64, 64, 64, 8, 2) if ws_bytes >= 168 * 64 * 128 * 4 else (112, 64, 64, 64, 8, 2)
+            elif m == 64 and n == 192:
+                sk, BM, BN, BK, nw, ns = (112, 64, 64, 64, 8, 2) if ws_bytes >= 112 * 64 * 192 * 4 else (56, 64, 64, 32, 4, 3)
             elif m == 32 and n == 96:
-                sk, BM, BN, BK, nw, ns = 168, 32, 32, 64, 4, 2
+                sk, BM, BN, BK, nw, ns = (168, 32, 32, 64, 4, 2) if ws_bytes >= 168 * 32 * 96 * 4 else (112, 32, 32, 64, 4, 2)
             else:
                 return fallback(A, B, C, batch, m, n, K, lda, ldb, ldc, sa, sb, sc, acc, ws, ws_bytes, stream)
             if ws_bytes < sk * m * n * 4:
@@ -334,12 +342,14 @@ def register_triton_bf16_bmm(lib, fallback_ptr: int) -> None:
         trans_b, add, ws, ws_bytes, stream,
     ):
         if batch == 1 and M >= 1024:
-            if (N == 192 and K == 192) or (N == 128 and K == 128):
-                BM, BN, BK, nw, ns = 128, 64, 64, 8, 2
+            if N == 384 and K == 384 and (not (trans_b and add)):
+                BM, BN, BK, nw, ns = 64, 128, 32, 8, 3
+            elif (N in (128, 192, 256, 384) and K == N) or (N in (128, 192) and K == 64) or (N == 64 and K == 192):
+                BM, BN, BK, nw, ns = 128, 64, 32, 8, 3
             elif N == 96 and K == 32:
                 BM, BN, BK, nw, ns = 64, 64, 32, 4, 3
-            elif N == 32 and K == 96:
-                BM, BN, BK, nw, ns = 128, 32, 32, 4, 3
+            elif (N == 32 and K == 96) or (N == 64 and K == 128):
+                BM, BN, BK, nw, ns = 128, 32, 32, 8, 3
             else:
                 return fallback(
                     A, B, C, D, batch, M, N, K,

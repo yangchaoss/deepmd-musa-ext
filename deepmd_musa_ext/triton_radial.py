@@ -95,7 +95,7 @@ def _c3_env_fwd_fake(r: torch.Tensor, inv_rcut: float, p: int) -> torch.Tensor:
 def _c3_env_bwd1_op(r: torch.Tensor, d_out: torch.Tensor, inv_rcut: float, p: int) -> torch.Tensor:
     E = r.shape[0]
     dr = torch.empty_like(r)
-    _c3_env_bwd1_kernel[(triton.cdiv(E, 256),)](r.contiguous(), d_out.contiguous(), dr, E, INV_RCUT=inv_rcut, P=p, BLOCK_E=256, num_warps=4)
+    _c3_env_bwd1_kernel[(triton.cdiv(E, 128),)](r.contiguous(), d_out.contiguous(), dr, E, INV_RCUT=inv_rcut, P=p, BLOCK_E=128, num_warps=8)
     return dr
 
 
@@ -109,9 +109,9 @@ def _c3_env_bwd2_op(r: torch.Tensor, d_out: torch.Tensor, u_r: torch.Tensor, inv
     E = r.shape[0]
     dr2 = torch.empty_like(r)
     d_d_out = torch.empty_like(d_out)
-    _c3_env_bwd2_kernel[(triton.cdiv(E, 256),)](
+    _c3_env_bwd2_kernel[(triton.cdiv(E, 128),)](
         r.contiguous(), d_out.contiguous(), u_r.contiguous(), dr2, d_d_out,
-        E, INV_RCUT=inv_rcut, P=p, BLOCK_E=256, num_warps=4,
+        E, INV_RCUT=inv_rcut, P=p, BLOCK_E=128, num_warps=8,
     )
     return dr2, d_d_out
 
@@ -318,7 +318,7 @@ def _rbf_bessel_fwd_fake(r: torch.Tensor, w: torch.Tensor, inv_rcut: float, p: i
 def _rbf_bessel_bwd1_op(r: torch.Tensor, w: torch.Tensor, d_out: torch.Tensor, inv_rcut: float, p: int) -> tuple[torch.Tensor, torch.Tensor]:
     E = r.shape[0]
     N_RBF = w.shape[1]
-    be = 128
+    be = 64
     br = triton.next_power_of_2(N_RBF)
     grid = (triton.cdiv(E, be),)
     dr = torch.empty_like(r)
@@ -341,7 +341,7 @@ def _rbf_bessel_bwd2_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     E = r.shape[0]
     N_RBF = w.shape[1]
-    be = 128
+    be = 32
     br = triton.next_power_of_2(N_RBF)
     grid = (triton.cdiv(E, be),)
     dr2 = torch.empty_like(r)
@@ -350,7 +350,7 @@ def _rbf_bessel_bwd2_op(
     _rbf_bessel_bwd2_kernel[grid](
         r.contiguous(), w.contiguous(), d_out.contiguous(), u_r.contiguous(), u_w.contiguous(),
         dr2, dw2_part, d_d_out,
-        E, N_RBF=N_RBF, INV_RCUT=inv_rcut, P=p, BLOCK_E=be, BLOCK_R=br, num_warps=4,
+        E, N_RBF=N_RBF, INV_RCUT=inv_rcut, P=p, BLOCK_E=be, BLOCK_R=br, num_warps=8,
     )
     return dr2, dw2_part.sum(dim=0, keepdim=True), d_d_out
 

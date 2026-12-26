@@ -221,6 +221,26 @@ def _install_musa_compat(receipt: dict[str, Any]) -> None:
         import musa_compat
     except ImportError:
         return
+    try:
+        import deepmd.dpmodel.utils.region as _dp_region
+    except ImportError:
+        _dp_region = None
+    try:
+        import deepmd.dpmodel.utils.nlist as _dp_nlist
+    except ImportError:
+        _dp_nlist = None
+    pre_region_norm = (
+        getattr(_dp_region, "normalize_coord", None)
+        if _dp_region is not None
+        and not getattr(getattr(_dp_region, "normalize_coord", None), "_dpa_musa_geometry_patch", False)
+        else None
+    )
+    pre_nlist_norm = (
+        getattr(_dp_nlist, "normalize_coord", None)
+        if _dp_nlist is not None
+        and not getattr(getattr(_dp_nlist, "normalize_coord", None), "_dpa_musa_geometry_patch", False)
+        else None
+    )
     installed = []
     for name in (
         "install_geometry_matmul",
@@ -233,6 +253,41 @@ def _install_musa_compat(receipt: dict[str, Any]) -> None:
         if callable(fn):
             fn()
             installed.append(name)
+    # musa_compat.install_geometry_remainder accesses coord.device directly,
+    # while dp --pt-expt test passes numpy.ndarray coordinates into normalize_coord.
+    def _wrap_normalize(owner: Any, attr: str, fallback: Any) -> None:
+        original = getattr(owner, attr, None)
+        if not callable(original) or getattr(original, "_deepmd_numpy_guard", False):
+            return
+
+        def normalize_coord(coord: Any, *args: Any, **kwargs: Any) -> Any:
+            if not hasattr(getattr(coord, "device", None), "type"):
+                if callable(fallback):
+                    return fallback(coord, *args, **kwargs)
+                if _dp_region is not None and args:
+                    import array_api_compat
+
+                    cell = args[0]
+                    xp = array_api_compat.array_namespace(coord, cell)
+                    icoord = _dp_region.phys2inter(coord, cell)
+                    icoord = xp.remainder(
+                        icoord, xp.ones((), dtype=icoord.dtype, device=array_api_compat.device(icoord))
+                    )
+                    return _dp_region.inter2phys(icoord, cell)
+                return coord
+            return original(coord, *args, **kwargs)
+
+        normalize_coord._deepmd_numpy_guard = True
+        if getattr(original, "_dpa_musa_geometry_patch", False):
+            normalize_coord._dpa_musa_geometry_patch = True
+        setattr(owner, attr, normalize_coord)
+        installed.append(f"{getattr(owner, '__name__', type(owner).__name__)}.{attr}:numpy")
+
+    _wrap_normalize(musa_compat, "normalize_coord", pre_region_norm)
+    if _dp_region is not None:
+        _wrap_normalize(_dp_region, "normalize_coord", pre_region_norm)
+    if _dp_nlist is not None:
+        _wrap_normalize(_dp_nlist, "normalize_coord", pre_nlist_norm or pre_region_norm)
     receipt["musa_compat"] = installed
 
 

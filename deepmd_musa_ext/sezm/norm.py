@@ -72,7 +72,7 @@ def _equiv_rmsnorm_bwd2_kernel(
     h_dx_ptr, h_dscale_ptr, h_dbias_ptr,
     dy_ptr, x_ptr, bw_ptr, adam_scale_ptr, exp_idx_ptr, inv_rms_ptr, mean0_ptr,
     g_dy_ptr, g_x_ptr, g_scale_part_ptr,
-    N, D, F, C,
+    N, D, F, C, LMAX_P1: tl.constexpr,
     HAS_HDX: tl.constexpr, HAS_HDSCALE: tl.constexpr, HAS_HDBIAS: tl.constexpr,
     BLOCK_D: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
@@ -119,8 +119,10 @@ def _equiv_rmsnorm_bwd2_kernel(
         a = tl.sum(p_h * xc * w)
         term = r * (p_h - r2 * a * xc)
         g_dy += S * term
-        g_sp_offs = pid * D * C + d_offs[:, None] * C + c_offs[None, :]
-        tl.store(g_scale_part_ptr + g_sp_offs, dy * term, mask=dc_mask)
+        g_sp_raw = dy * term
+        for l in tl.static_range(LMAX_P1):
+            gl = tl.sum(tl.where((l_idx[:, None] == l) & dc_mask, g_sp_raw, 0.0), axis=0)
+            tl.store(g_scale_part_ptr + ((l * F + f) * N + n) * C + c_offs, gl, mask=c_mask)
 
     p_v = tl.zeros((BLOCK_D, BLOCK_C), dtype=tl.float32)
     c_dot = 0.0
@@ -165,25 +167,30 @@ def dpa4_equiv_rmsnorm_bwd2(h_dx, h_dscale, h_dbias, grad_out, x, balance_weight
         return torch.zeros_like(dy), torch.zeros_like(x), torch.zeros_like(adam_scale)
 
     N, D, F, C = x.shape
+    lmax_p1 = int(adam_scale.shape[0])
     g_dy = torch.empty_like(dy)
     g_x = torch.empty_like(x)
     has_hdx = h_dx is not None
     has_hds = h_dscale is not None
     has_hdb = h_dbias is not None
-    g_sp = torch.empty((N * F, D, C), device=x.device, dtype=torch.float32) if has_hdx else dy
+    g_sp = torch.empty((lmax_p1, F, N, C), device=x.device, dtype=torch.float32) if has_hdx else dy
+    bd = triton.next_power_of_2(D)
+    bc = triton.next_power_of_2(C)
+    nw = 1 if bd * bc <= 512 else 2
     _equiv_rmsnorm_bwd2_kernel[(N * F,)](
         h_dx.contiguous() if has_hdx else dy,
         h_dscale.contiguous() if has_hds else dy,
         h_dbias.contiguous() if has_hdb else dy,
         dy, x, balance_weight, adam_scale, expand_index, inv_rms, x0_mean,
         g_dy, g_x, g_sp,
-        N, D, F, C,
+        N, D, F, C, LMAX_P1=lmax_p1,
         HAS_HDX=has_hdx, HAS_HDSCALE=has_hds, HAS_HDBIAS=has_hdb,
-        BLOCK_D=triton.next_power_of_2(D), BLOCK_C=triton.next_power_of_2(C),
+        BLOCK_D=bd, BLOCK_C=bc, num_warps=nw,
     )
-    g_scale = torch.zeros_like(adam_scale)
     if has_hdx:
-        g_scale.index_add_(0, expand_index, g_sp.reshape(N, F, D, C).sum(dim=0).permute(1, 0, 2))
+        g_scale = g_sp.sum(dim=2)
+    else:
+        g_scale = torch.zeros_like(adam_scale)
     return g_dy, g_x, g_scale
 
 
