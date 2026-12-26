@@ -109,7 +109,7 @@ pip_install() {
 }
 
 build_fused() {
-    # Stage-2 multi-frame fused C++ core (deepmd-musa-ext/native).
+    # Multi-frame fused C++ core (deepmd-musa-ext/native).
     local out="${DP_MUSA_FUSED_BUILD:-$WORKDIR/build/fused}"
     mkdir -p "$out"
     log "compile deepmd-musa-ext/native -> $out"
@@ -184,7 +184,8 @@ from pathlib import Path
 fused, hybrid = map(Path, sys.argv[1:3])
 expected = {
     "deepmd.pt_expt": {"musa"},
-    "deepmd.pt_expt.training_engine": {"fast_nano"},
+    "deepmd.pt_expt.device_plugins": {"musa"},
+    "deepmd.pt_expt.training_engine": {"fast_nano", "musa_general"},
     "deepmd.pt_expt.eval_graph_replay": {"musa"},
 }
 failed = False

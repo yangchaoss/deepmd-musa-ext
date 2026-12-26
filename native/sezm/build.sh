@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NATIVE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${1:-$SCRIPT_DIR/build}"
-KIT_DIR="${DP_KIT_DIR:-/dev/shm/V3-WAVE-B-H/kit}"
+KIT_DIR="${DP_KIT_DIR:-$SCRIPT_DIR/../../../deepmd-kit}"
 mkdir -p "$OUT_DIR"
 
 # Prepare MUSA 4.3.5 MTRTC include/bin paths cleanly inside container

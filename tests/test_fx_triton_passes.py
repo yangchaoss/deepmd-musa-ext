@@ -557,4 +557,3 @@ def test_triton_2d_fuse_where_bool_guard_musa() -> None:
     before = str(cpu_gm.graph)
     got, stats = t2d.apply_triton_2d_fusion(cpu_gm, min_numel=1)
     assert got is cpu_gm and str(cpu_gm.graph) == before and not any(stats.values())
-
