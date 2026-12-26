@@ -38,6 +38,7 @@ _OPT_OUT = frozenset({"off", "cpu", "cuda", "none"})
 
 _LOCK = threading.RLock()
 _MOUNTED = False
+_MOUNTING = False
 _LIBRARIES: list[Any] = []
 _receipt: dict[str, Any] = {}
 
@@ -50,11 +51,12 @@ def receipt() -> dict[str, Any]:
 
 def reset_for_tests() -> None:
     """Forget the one-time bind; intended for isolated unit tests."""
-    global _MOUNTED
+    global _MOUNTED, _MOUNTING
     from . import triton_runtime
 
     with _LOCK:
         _MOUNTED = False
+        _MOUNTING = False
         _LIBRARIES.clear()
         _receipt.clear()
         triton_runtime._INSTALLED.clear()
@@ -201,7 +203,12 @@ def _install_triton_runtime(receipt: dict[str, Any]) -> None:
 
 def _bind_sezm_operators(receipt: dict[str, Any], library: Any) -> None:
     """Bind Route-C native SEZM ops onto the single ``PrivateUse1`` library."""
-    from . import sezm
+    try:
+        from . import sezm
+    except ImportError as exc:
+        receipt["sezm_ops"] = []
+        receipt["sezm_error"] = f"{type(exc).__name__}: {exc}"
+        return
 
     if not sezm.sezm_available():
         receipt["sezm_ops"] = []
@@ -329,10 +336,11 @@ def mount() -> dict[str, Any]:
     runtime is missing; the automatic default stays a clean no-op on hosts
     without ``torch_musa``.
     """
-    global _MOUNTED
+    global _MOUNTED, _MOUNTING
     with _LOCK:
-        if _MOUNTED:
+        if _MOUNTED or _MOUNTING:
             return dict(_receipt)
+        _MOUNTING = True
         requested = requested_provider()
         result: dict[str, Any] = {
             "requested": requested,
@@ -357,6 +365,7 @@ def mount() -> dict[str, Any]:
                 result["backend"] = "musa"
                 result["mounted"] = True
         finally:
+            _MOUNTING = False
             _receipt.clear()
             _receipt.update(result)
             _MOUNTED = keep
