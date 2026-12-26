@@ -28,6 +28,7 @@ MUSA_ORDER_CAPS = {
 }
 # Wave A keeps Triton levels at (0, 0) until Wave B closes fp64 where/validation/bwd2 gates.
 MUSA_INFER_LEVEL, MUSA_TRAIN_LEVEL = 0, 0
+MUSA_NATIVE_INFER_LEVEL, MUSA_NATIVE_TRAIN_LEVEL = 1, 1
 _INSTALLED: dict[str, Any] = {}
 
 
@@ -58,7 +59,14 @@ def install(device_type: str, dispatch_key: str) -> dict[str, Any]:
     """Register the MUSA dispatch key and Triton levels once per process."""
     if _INSTALLED:
         return dict(_INSTALLED)
-    receipt = dict(installed=False, reason=None, dispatch_key=dispatch_key, infer=None, train=None)
+    receipt = dict(
+        installed=False,
+        reason=None,
+        dispatch_key=dispatch_key,
+        infer=None,
+        train=None,
+        native_installed=False,
+    )
     host_mod, dev_mod, reason = _load_host()
     if host_mod is not None and dev_mod is not None:
         try:
@@ -67,10 +75,27 @@ def install(device_type: str, dispatch_key: str) -> dict[str, Any]:
                 device_type, infer=MUSA_INFER_LEVEL, train=MUSA_TRAIN_LEVEL
             )
             dev_mod.register_triton_order_cap(device_type, MUSA_ORDER_CAPS)
+            reg_native = getattr(host_mod, "register_default_native_levels", None)
+            reg_policy = getattr(host_mod, "register_native_op_policy", None)
+            if callable(reg_native):
+                reg_native(
+                    device_type,
+                    infer=MUSA_NATIVE_INFER_LEVEL,
+                    train=MUSA_NATIVE_TRAIN_LEVEL,
+                )
+            if callable(reg_policy):
+                from .sezm import policy as sezm_policy
+
+                reg_policy(device_type, sezm_policy.allow_op)
         except Exception as exc:  # noqa: BLE001 - never break the host import
             reason = f"host rejected the MUSA defaults: {type(exc).__name__}: {exc}"
         else:
-            receipt.update(installed=True, infer=MUSA_INFER_LEVEL, train=MUSA_TRAIN_LEVEL)
+            receipt.update(
+                installed=True,
+                infer=MUSA_INFER_LEVEL,
+                train=MUSA_TRAIN_LEVEL,
+                native_installed=callable(reg_native) and callable(reg_policy),
+            )
     if not receipt["installed"]:
         receipt["reason"] = reason
         LOGGER.warning("deepmd-musa-ext: MUSA Triton runtime disabled: %s", reason)

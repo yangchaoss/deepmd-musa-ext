@@ -118,6 +118,10 @@ class MountTests(unittest.TestCase):
             plugin,
             "_bind_route3_operators",
             side_effect=lambda r, lib=None: r.update(route3_modules=[]),
+        ), patch.object(
+            plugin,
+            "_bind_sezm_operators",
+            side_effect=lambda r, lib=None: r.update(sezm_ops=[]),
         ):
             plugin._bind_musa(receipt)
         self.assertEqual(torch.musa.set_calls, [0])
@@ -138,6 +142,23 @@ class MountTests(unittest.TestCase):
         self.assertEqual(plugin._local_rank(), 3)
         del os.environ["LOCAL_RANK"]
         self.assertEqual(plugin._local_rank(), 0)
+
+    def test_reentrant_mount_is_noop(self):
+        calls = 0
+
+        def _fake_bind(receipt):
+            nonlocal calls
+            calls += 1
+            plugin.mount()
+            receipt["hooks"].append("reentrant_ok")
+
+        with patch.object(plugin, "_find_musa", return_value=True), patch.object(
+            plugin, "_bind_musa", side_effect=_fake_bind
+        ):
+            res = plugin.mount()
+        self.assertTrue(res["mounted"])
+        self.assertEqual(calls, 1)
+        self.assertEqual(res["hooks"], ["reentrant_ok"])
 
     def test_publish_host_device_fills_cpu_default(self):
         env_module = ModuleType("deepmd.pt_expt.utils.env")
@@ -245,6 +266,7 @@ class Route3BindingTests(unittest.TestCase):
              patch.object(plugin, "_import_torch_musa", return_value=torch), \
              patch.object(plugin, "_publish_host_device", side_effect=lambda t, n, r: None), \
              patch.object(plugin, "_install_triton_runtime", side_effect=lambda r: None), \
+             patch.object(plugin, "_bind_sezm_operators", side_effect=lambda r, lib=None: None), \
              patch.object(plugin, "_bind_export_adapters", side_effect=lambda r: None):
             plugin._bind_musa(receipt)
         self.assertTrue(receipt["graph_fitting_schemas_defined"])
@@ -298,6 +320,8 @@ class OldHostTests(unittest.TestCase):
             plugin, "_import_torch_musa", return_value=torch
         ), patch.object(
             plugin, "_bind_route3_operators", side_effect=lambda r, lib=None: None
+        ), patch.object(
+            plugin, "_bind_sezm_operators", side_effect=lambda r, lib=None: r.update(sezm_ops=[])
         ), patch.object(
             plugin, "_bind_export_adapters", side_effect=lambda r: r.update(export_adapters=[])
         ), patch.object(

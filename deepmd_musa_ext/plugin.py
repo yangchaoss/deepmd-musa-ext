@@ -38,6 +38,7 @@ _OPT_OUT = frozenset({"off", "cpu", "cuda", "none"})
 
 _LOCK = threading.RLock()
 _MOUNTED = False
+_MOUNTING = False
 _LIBRARIES: list[Any] = []
 _receipt: dict[str, Any] = {}
 
@@ -50,11 +51,15 @@ def receipt() -> dict[str, Any]:
 
 def reset_for_tests() -> None:
     """Forget the one-time bind; intended for isolated unit tests."""
-    global _MOUNTED
+    global _MOUNTED, _MOUNTING
+    from . import triton_runtime
+
     with _LOCK:
         _MOUNTED = False
+        _MOUNTING = False
         _LIBRARIES.clear()
         _receipt.clear()
+        triton_runtime._INSTALLED.clear()
 
 
 def requested_provider() -> str:
@@ -196,6 +201,103 @@ def _install_triton_runtime(receipt: dict[str, Any]) -> None:
     receipt["triton_runtime"] = triton_runtime.install("musa", receipt["dispatch_key"])
 
 
+def _bind_sezm_operators(receipt: dict[str, Any], library: Any) -> None:
+    """Bind Route-C native SEZM ops onto the single ``PrivateUse1`` library."""
+    try:
+        from . import sezm
+    except ImportError as exc:
+        receipt["sezm_ops"] = []
+        receipt["sezm_error"] = f"{type(exc).__name__}: {exc}"
+        return
+
+    if not sezm.sezm_available():
+        receipt["sezm_ops"] = []
+        return
+    try:
+        registered = sezm.register_deepmd_ops(library)
+    except Exception as exc:  # noqa: BLE001 - never abort mount on optional SEZM bind
+        receipt["sezm_ops"] = []
+        receipt["sezm_error"] = f"{type(exc).__name__}: {exc}"
+        return
+    receipt["sezm_ops"] = sorted(registered)
+
+
+def _install_musa_compat(receipt: dict[str, Any]) -> None:
+    """Install MUSA float64 geometry/where/argsort/sqrt compatibility patches if available."""
+    try:
+        import musa_compat
+    except ImportError:
+        return
+    try:
+        import deepmd.dpmodel.utils.region as _dp_region
+    except ImportError:
+        _dp_region = None
+    try:
+        import deepmd.dpmodel.utils.nlist as _dp_nlist
+    except ImportError:
+        _dp_nlist = None
+    pre_region_norm = (
+        getattr(_dp_region, "normalize_coord", None)
+        if _dp_region is not None
+        and not getattr(getattr(_dp_region, "normalize_coord", None), "_dpa_musa_geometry_patch", False)
+        else None
+    )
+    pre_nlist_norm = (
+        getattr(_dp_nlist, "normalize_coord", None)
+        if _dp_nlist is not None
+        and not getattr(getattr(_dp_nlist, "normalize_coord", None), "_dpa_musa_geometry_patch", False)
+        else None
+    )
+    installed = []
+    for name in (
+        "install_geometry_matmul",
+        "install_geometry_remainder",
+        "install_fp64_argsort",
+        "install_fp64_where",
+        "install_fp64_sqrt",
+    ):
+        fn = getattr(musa_compat, name, None)
+        if callable(fn):
+            fn()
+            installed.append(name)
+    # musa_compat.install_geometry_remainder accesses coord.device directly,
+    # while dp --pt-expt test passes numpy.ndarray coordinates into normalize_coord.
+    def _wrap_normalize(owner: Any, attr: str, fallback: Any) -> None:
+        original = getattr(owner, attr, None)
+        if not callable(original) or getattr(original, "_deepmd_numpy_guard", False):
+            return
+
+        def normalize_coord(coord: Any, *args: Any, **kwargs: Any) -> Any:
+            if not hasattr(getattr(coord, "device", None), "type"):
+                if callable(fallback):
+                    return fallback(coord, *args, **kwargs)
+                if _dp_region is not None and args:
+                    import array_api_compat
+
+                    cell = args[0]
+                    xp = array_api_compat.array_namespace(coord, cell)
+                    icoord = _dp_region.phys2inter(coord, cell)
+                    icoord = xp.remainder(
+                        icoord, xp.ones((), dtype=icoord.dtype, device=array_api_compat.device(icoord))
+                    )
+                    return _dp_region.inter2phys(icoord, cell)
+                return coord
+            return original(coord, *args, **kwargs)
+
+        normalize_coord._deepmd_numpy_guard = True
+        if getattr(original, "_dpa_musa_geometry_patch", False):
+            normalize_coord._dpa_musa_geometry_patch = True
+        setattr(owner, attr, normalize_coord)
+        installed.append(f"{getattr(owner, '__name__', type(owner).__name__)}.{attr}:numpy")
+
+    _wrap_normalize(musa_compat, "normalize_coord", pre_region_norm)
+    if _dp_region is not None:
+        _wrap_normalize(_dp_region, "normalize_coord", pre_region_norm)
+    if _dp_nlist is not None:
+        _wrap_normalize(_dp_nlist, "normalize_coord", pre_nlist_norm or pre_region_norm)
+    receipt["musa_compat"] = installed
+
+
 def _bind_musa(receipt: dict[str, Any]) -> None:
     """Perform the one-time device/operator/export bind on a MUSA runtime."""
     local_rank = _local_rank()
@@ -203,13 +305,21 @@ def _bind_musa(receipt: dict[str, Any]) -> None:
     torch.musa.set_device(local_rank)
     if torch.musa.current_device() != local_rank:
         raise RuntimeError(f"MUSA rank binding failed for device {local_rank}")
+    try:
+        torch.set_float32_matmul_precision("high")
+        if hasattr(torch.backends, "musa") and hasattr(torch.backends.musa, "matmul"):
+            torch.backends.musa.matmul.allow_tf32 = True
+    except Exception:  # noqa: BLE001
+        pass
     receipt["dispatch_key"] = torch._C._dispatch_key_for_device("musa")
     receipt["privateuse1"] = torch._C._get_privateuse1_backend_name()
     receipt["device"] = f"musa:{local_rank}"
     receipt["hooks"].append("device_context")
     library = _bind_operator_namespace(torch, receipt)
     _bind_route3_operators(receipt, library)
+    _bind_sezm_operators(receipt, library)
     _publish_host_device(torch, local_rank, receipt)
+    _install_musa_compat(receipt)
     _install_triton_runtime(receipt)
     if {"graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient"} <= set(receipt.get("route3_ops", ())):
         from deepmd.pt_expt.kernels import graph_fitting
@@ -226,10 +336,11 @@ def mount() -> dict[str, Any]:
     runtime is missing; the automatic default stays a clean no-op on hosts
     without ``torch_musa``.
     """
-    global _MOUNTED
+    global _MOUNTED, _MOUNTING
     with _LOCK:
-        if _MOUNTED:
+        if _MOUNTED or _MOUNTING:
             return dict(_receipt)
+        _MOUNTING = True
         requested = requested_provider()
         result: dict[str, Any] = {
             "requested": requested,
@@ -254,6 +365,7 @@ def mount() -> dict[str, Any]:
                 result["backend"] = "musa"
                 result["mounted"] = True
         finally:
+            _MOUNTING = False
             _receipt.clear()
             _receipt.update(result)
             _MOUNTED = keep

@@ -45,7 +45,7 @@ Everything else is refused or falls back to the untouched native path.
                             FastNanoEngine                            │
                                │  admit / refuse (fail-closed gate)  │
                                ▼                                     │
-    Stage2 multi-frame fused C++ core                                │
+    Multi-frame fused C++ core                                       │
       native/dpa4c_train_engine.cpp + native/dpa4c_train_kernels.mu  │
       (auto:1024 frame pool: nano/frame_store.py,                    │
        nano/deepmd_csr_adapter.py)                                   │
